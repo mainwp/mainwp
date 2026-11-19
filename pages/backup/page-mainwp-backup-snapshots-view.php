@@ -1130,7 +1130,13 @@ class MainWP_Backup_Snapshots_View { // phpcs:ignore Generic.Classes.OpeningBrac
                 button.addClass( 'loading' );
                 $.post( ajaxurl, { action: 'mainwp_backup_snapshot_download_url', security: nonces.download, snapshot_id: button.data( 'snapshot' ) }, function ( response ) {
                     if ( response && response.url ) {
-                        window.location.assign( response.url );
+                        if ( window.mainwpDownload && window.mainwpDownload.startSnapshot ) {
+                            window.mainwpDownload.startSnapshot( response.url ).catch( function () {
+                                window.alert( downloadLabels.failed );
+                            } );
+                        } else {
+                            window.location.assign( response.url );
+                        }
                     } else {
                         window.alert( response && response.error ? response.error : downloadLabels.failed );
                     }

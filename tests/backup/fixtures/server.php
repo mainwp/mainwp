@@ -37,6 +37,17 @@ if ( preg_match( '/bytes=(\d+)-/', $range_header, $m ) ) {
 }
 
 switch ( $path ) {
+    case '/diagnostic-413':
+        http_response_code( 413 );
+        header( 'Content-Type: text/html' );
+        header( 'Set-Cookie: diagnostic-secret-cookie=secret-cookie-value' );
+        header( 'Authorization: Bearer secret-authorization-value' );
+        header( 'X-Unknown: secret-unknown-header' );
+        $error_body = 'Authorization: Basic ' . base64_encode( 'user:pass' );
+        header( 'Content-Length: ' . strlen( $error_body ) );
+        echo $error_body;
+        break;
+
     case '/sync-ftp':
         header( 'Location: ftp://127.0.0.1:' . (int) $_GET['port'] . '/child-response', true, 302 );
         break;

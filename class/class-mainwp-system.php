@@ -945,7 +945,7 @@ class MainWP_System { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Conte
                     return;
                 }
                 if ( ! MainWP_System_Utility::is_admin() || ! \mainwp_current_user_can( 'dashboard', 'execute_backups' ) || ! \mainwp_current_user_can( 'dashboard', 'download_backups' ) ) {
-                    return;
+                    self::refuse_download( 403 );
                 }
                 $mwpdl    = isset( $_REQUEST['mwpdl'] ) ? wp_unslash( $_REQUEST['mwpdl'] ) : '';
                 $decoded  = rawurldecode( $mwpdl );
@@ -956,7 +956,7 @@ class MainWP_System { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Conte
                 }
                 $website = MainWP_DB::instance()->get_website_by_id( $site_id );
                 if ( empty( $website ) || ! MainWP_System_Utility::can_edit_website( $website ) || ! \mainwp_current_user_can( 'site', $site_id ) ) {
-                    return;
+                    self::refuse_download( 403 );
                 }
                 $mwpDir = MainWP_Backup_Private_Root::resolve();
                 if ( is_wp_error( $mwpDir ) || stristr( $decoded, '..' ) ) {
@@ -1001,20 +1001,36 @@ class MainWP_System { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Conte
             $valid_sig = ! stristr( rawurldecode( $mwpdl ), '..' ) && MainWP_System_Utility::valid_download_sig( $file, $sig_value );
 
             if ( $hasWPFileSystem && $wp_filesystem->exists( $file ) && $valid_sig ) {
+                $signature = json_decode( rawurldecode( $sig_value ), true );
+                if ( 2 === ( $signature['version'] ?? null ) ) {
+                    clearstatcache( true, $file );
+                    if ( filesize( $file ) !== $signature['size'] || filemtime( $file ) !== $signature['mtime'] ) {
+                        self::refuse_download( 409 );
+                    }
+                }
                 MainWP_System_Handler::instance()->upload_file( $file );
                 exit();
             }
 
-            status_header( 403 );
-            header( 'Content-Type: text/plain; charset=utf-8' );
-            echo 'Download link is invalid or expired.';
-            exit();
+            self::refuse_download( 403 );
         } elseif ( isset( $_GET['page'] ) ) {
             if ( MainWP_System_Utility::is_admin() && 'mainwp-setup' === $_GET['page'] ) {
                 MainWP_Setup_Wizard::get_instance();
             }
         }
         // phpcs:enable
+    }
+
+    /**
+     * Keep refusals out of the attachment stream.
+     *
+     * @param int $status HTTP status for the refusal.
+     */
+    private static function refuse_download( int $status ): never {
+        status_header( $status );
+        header( 'Content-Type: text/plain; charset=utf-8' );
+        echo 409 === $status ? 'The backup archive has changed.' : 'Download link is invalid or expired.';
+        exit();
     }
 
     /**
@@ -1495,6 +1511,8 @@ class MainWP_System { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Conte
             wp_enqueue_script( 'mainwp-managesites-import', MAINWP_PLUGIN_URL . 'assets/js/mainwp-managesites-import.js', array(), $this->current_version, true );
             wp_enqueue_script( 'mainwp-plugins-themes', MAINWP_PLUGIN_URL . 'assets/js/mainwp-plugins-themes.js', array(), $this->current_version, true );
             wp_enqueue_script( 'mainwp-backups', MAINWP_PLUGIN_URL . 'assets/js/mainwp-backups.js', array(), $this->current_version, true );
+            wp_enqueue_script( 'mainwp-download', MAINWP_PLUGIN_URL . 'assets/js/mainwp-download.js', array(), $this->current_version, true );
+            wp_localize_script( 'mainwp-download', 'mainwpDownload', array( 'workerUrl' => MAINWP_PLUGIN_URL . 'assets/js/mainwp-download-worker.js' ) );
             wp_enqueue_script( 'mainwp-posts', MAINWP_PLUGIN_URL . 'assets/js/mainwp-posts.js', array(), $this->current_version, true );
             wp_enqueue_script( 'mainwp-users', MAINWP_PLUGIN_URL . 'assets/js/mainwp-users.js', array(), $this->current_version, true );
             wp_enqueue_script( 'mainwp-clients', MAINWP_PLUGIN_URL . 'assets/js/mainwp-clients.js', array(), $this->current_version, true );

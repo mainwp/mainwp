@@ -3245,7 +3245,7 @@ class MainWP_Connect { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Cont
             }
             ++$requests;
 
-            $result = static::perform_download_request( $request_url, $file, $expected_size, $local_size, $http_user, $http_pass, $website, $range_end );
+            $result = static::perform_download_request( $request_url, $file, $expected_size, $local_size, $http_user, $http_pass, $website, $range_end, $segment_bytes );
 
             if ( 'restart' === $result ) {
                 // Unusable resume state (416 size mismatch) - delete and download fresh, once.
@@ -3336,11 +3336,12 @@ class MainWP_Connect { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Cont
      * @param mixed       $http_pass     htaccess password.
      * @param object|null $website     Child site TLS settings; null uses cURL defaults.
      * @param int|null    $range_end   Last byte of a bounded part, null for an open-ended request.
+     * @param int         $segment_bytes Selected part size, zero when segmentation is unavailable.
      *
      * @return string 'done' when handled, 'segment' when a bounded part landed in full, 'already_complete' when a 416 confirms the local total, or 'restart' to retry from scratch.
      * @throws MainWP_Exception When the transfer fails.
      */
-    private static function perform_download_request( $url, $file, $expected_size, $local_size, $http_user, $http_pass, $website, $range_end = null ) { // phpcs:ignore -- NOSONAR - complex.
+    private static function perform_download_request( $url, $file, $expected_size, $local_size, $http_user, $http_pass, $website, $range_end = null, $segment_bytes = 0 ) { // phpcs:ignore -- NOSONAR - complex.
         // get_get_data_authed() builds the URL from siteurl when url is empty, so the request URL is the host to hold redirects to.
         $site_url = null !== $website && ! empty( $website->url ) ? (string) $website->url : $url;
         $agent    = 'Mozilla/5.0 (compatible; MainWP/' . MainWP_System::$version . '; +http://mainwp.com)';
@@ -3361,17 +3362,24 @@ class MainWP_Connect { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Cont
             }
         }
 
-        $response_headers     = array();
-        $state                = new \stdClass();
-        $state->fp            = null;
-        $state->mode          = null;
-        $state->discard       = false;
-        $state->exception     = null;
-        $state->bytes         = 0;
-        $state->last_progress = 0;
-        $state->oversized     = false;
-        $state->limit         = null;
-        $state->overflow      = false;
+        $response_headers      = array();
+        $state                 = new \stdClass();
+        $state->fp             = null;
+        $state->mode           = null;
+        $state->discard        = false;
+        $state->exception      = null;
+        $state->bytes          = 0;
+        $state->last_progress  = 0;
+        $state->oversized      = false;
+        $state->limit          = null;
+        $state->overflow       = false;
+        $state->diagnostics    = false;
+        $state->hops           = array();
+        $state->outgoing_range = '';
+        try {
+            $state->diagnostics = MainWP_Backup_Diagnostics::is_enabled();
+        } catch ( \Throwable $diagnostic_error ) { // phpcs:ignore Generic.CodeAnalysis.EmptyStatement -- recording must not affect the transfer.
+        }
 
         /**
          * Filter the transfer limits for backup file downloads.
@@ -3468,6 +3476,7 @@ class MainWP_Connect { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Cont
             );
             $headers[] = 'Range: bytes=' . $requested_offset . '-' . ( null !== $range_end ? (int) $range_end : '' );
             curl_setopt( $ch, CURLOPT_HTTPHEADER, $headers );
+            $state->outgoing_range = 'bytes=' . $requested_offset . '-' . ( null !== $range_end ? (int) $range_end : '' );
         }
 
         curl_setopt(
@@ -3477,6 +3486,14 @@ class MainWP_Connect { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Cont
                 $trimmed = trim( $header );
                 if ( 0 === stripos( $trimmed, 'HTTP/' ) ) {
                     $response_headers = array(); // New status line (redirect) - discard previous headers.
+                    if ( $state->diagnostics && count( $state->hops ) < 5 ) {
+                        try {
+                            $state->hops[] = array(
+                                'status' => (int) curl_getinfo( $handle, CURLINFO_RESPONSE_CODE ),
+                            );
+                        } catch ( \Throwable $diagnostic_error ) { // phpcs:ignore Generic.CodeAnalysis.EmptyStatement -- recording must not affect redirect validation.
+                        }
+                    }
                 }
                 if ( 0 === stripos( $trimmed, 'Location:' ) && (int) curl_getinfo( $handle, CURLINFO_RESPONSE_CODE ) >= 300 && (int) curl_getinfo( $handle, CURLINFO_RESPONSE_CODE ) < 400 ) {
                     $current_url = (string) curl_getinfo( $handle, CURLINFO_EFFECTIVE_URL );
@@ -3634,6 +3651,30 @@ class MainWP_Connect { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Cont
             }
         }
         try {
+            if ( $state->diagnostics ) {
+                $attempt['expected_size']       = false === $expected_size ? null : $expected_size;
+                $attempt['segment_bytes']       = $segment_bytes;
+                $attempt['segmentation_reason'] = false === $expected_size ? 'unknown_size' : ( 0 === $segment_bytes ? 'no_renewal_callback' : ( null === $range_end ? 'fits_one_part' : 'bounded_range' ) );
+                $attempt['outgoing_range']      = $state->outgoing_range;
+                $attempt['response_hops']       = $state->hops;
+                $attempt['content_length']      = null;
+                $attempt['content_range_total'] = null;
+                $attempt['response_headers']    = self::download_diagnostic_headers( $response_headers );
+                foreach ( $response_headers as $header_line ) {
+                    if ( preg_match( '/^Content-Length:\s*(\d+)$/iD', $header_line, $match ) ) {
+                        $attempt['content_length'] = (int) $match[1];
+                    } elseif ( 0 === stripos( $header_line, 'Content-Range:' ) ) {
+                        $range                          = self::parse_content_range_header( $header_line );
+                        $attempt['content_range_total'] = is_array( $range ) ? ( $range['total'] ?? null ) : null;
+                    }
+                }
+                $attempt['caller_path'] = array();
+                foreach ( debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS, 10 ) as $frame ) { // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace -- function names only; no arguments or paths.
+                    if ( isset( $frame['class'] ) && 0 === strpos( $frame['class'], __NAMESPACE__ . '\\MainWP_' ) ) {
+                        $attempt['caller_path'][] = $frame['class'] . '::' . $frame['function'];
+                    }
+                }
+            }
             do_action(
                 'mainwp_backup_diag_poll',
                 $attempt,
@@ -3732,6 +3773,38 @@ class MainWP_Connect { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Cont
         }
 
         return 'done';
+    }
+
+    /**
+     * Keep only typed response evidence, never arbitrary remote header values.
+     *
+     * @param array $headers Response header lines.
+     * @return array Safe header values.
+     */
+    private static function download_diagnostic_headers( array $headers ): array {
+        $safe     = array();
+        $patterns = array(
+            'content-length'              => '/^\d+$/D',
+            'content-range'               => '/^bytes (?:\d+-\d+|\*)\/(?:\d+|\*)$/D',
+            'content-type'                => '/^(?:text\/html|text\/plain|application\/octet-stream)(?:;\s*charset=[a-zA-Z0-9-]+)?$/D',
+            'server'                      => '/^(?:openlitespeed|litespeed|nginx|apache)(?:\/[0-9.]+)?$/iD',
+            'x-mainwp-diag-build'         => '/^MWP-2286-[a-f0-9]{7,40}$/D',
+            'x-mainwp-diag-range'         => '/^(?:absent|invalid|bytes=\d*-\d*)$/D',
+            'x-mainwp-diag-size'          => '/^\d+$/D',
+            'x-mainwp-diag-mtime'         => '/^\d+$/D',
+            'x-mainwp-diag-file'          => '/^[a-f0-9]{64}$/D',
+            'x-mainwp-diag-status'        => '/^(?:200|206|416)$/D',
+            'x-mainwp-diag-length'        => '/^\d+$/D',
+            'x-mainwp-diag-content-range' => '/^(?:absent|bytes (?:\d+-\d+|\*)\/\d+)$/D',
+        );
+        foreach ( $headers as $line ) {
+            $pair = explode( ':', $line, 2 );
+            $name = strtolower( $pair[0] );
+            if ( isset( $patterns[ $name ], $pair[1] ) && preg_match( $patterns[ $name ], trim( $pair[1] ) ) ) {
+                $safe[ $name ] = trim( $pair[1] );
+            }
+        }
+        return $safe;
     }
 
     /**

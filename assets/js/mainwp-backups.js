@@ -368,6 +368,7 @@ backup_download_file = function (pSiteId, type, url, file, regexfile, size, subf
         site_id: pSiteId,
         type: type,
         url: url,
+        size: size,
         local: file
     });
     backupDownloadRunning = true;
@@ -1516,6 +1517,7 @@ updatesoverview_backupnow_download_file = function (pSiteId, pSiteName, type, ur
         site_id: pSiteId,
         type: type,
         url: url,
+        size: size,
         local: file
     });
     updatesoverviewBackupDownloadRunning = true;

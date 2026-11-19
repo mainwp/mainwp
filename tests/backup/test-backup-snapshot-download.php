@@ -11,8 +11,12 @@ use MainWP\Dashboard\MainWP_Backup_Download;
 use MainWP\Dashboard\MainWP_Backup_Private_Root;
 use MainWP\Dashboard\MainWP_Manage_Sites;
 use MainWP\Dashboard\MainWP_DB;
+use MainWP\Dashboard\MainWP_System;
+use MainWP\Dashboard\MainWP_System_Handler;
+use MainWP\Dashboard\MainWP_System_Utility;
 
 require_once __DIR__ . '/trait-backup-private-root-fixture.php';
+require_once __DIR__ . '/fixtures/download-range-probe.php';
 
 /** Exercise persisted tokens, real site rights, and the returning streamer. */
 class MainWP_Backup_Snapshot_Download_Test extends MainWP_Abilities_Test_Case {
@@ -192,6 +196,7 @@ class MainWP_Backup_Snapshot_Download_Test extends MainWP_Abilities_Test_Case {
 		}
 		try {
 			$this->assertWPError( MainWP_Backup_Download::redeem_download( $query ) );
+			$this->assertWPError( MainWP_Backup_Download::redeem_segmented_download( $query ) );
 			if ( 'other user' !== $state ) {
 				$this->assertWPError( MainWP_Backup_Download::create_download_url( $this->snapshot_id ) );
 			}
@@ -259,6 +264,162 @@ class MainWP_Backup_Snapshot_Download_Test extends MainWP_Abilities_Test_Case {
 			'another artifact' => array( 'artifact' ),
 			'array token'      => array( 'array token' ),
 		);
+	}
+
+	/** The worker receives a signed private URL only after consuming the snapshot token. */
+	public function test_segmented_handoff_redeems_token_and_binds_private_file() {
+		list( $query, $key ) = $this->link();
+		$url                 = MainWP_Backup_Download::redeem_segmented_download( $query );
+		$this->assertIsString( $url );
+		parse_str( wp_parse_url( $url, PHP_URL_QUERY ), $params );
+		$this->assertSame( 'private', $params['root'] );
+		$this->assertSame( 'sites/' . $this->site_id . '/snapshot.zip', $params['mwpdl'] );
+		$value = json_decode( rawurldecode( $params['sig'] ), true );
+		$this->assertSame( 2, $value['version'] );
+		$this->assertSame( filesize( $this->path ), $value['size'] );
+		$this->assertSame( filemtime( $this->path ), $value['mtime'] );
+		$this->assertTrue( MainWP_System_Utility::valid_download_sig( $this->path, $params['sig'] ) );
+		$this->assertFalse( get_site_transient( $key ) );
+		$this->assertWPError( MainWP_Backup_Download::redeem_segmented_download( $query ) );
+	}
+
+	/**
+	 * Access or file identity can change after the worker has received bytes.
+	 *
+	 * @dataProvider snapshot_changes
+	 * @param string $change Change between requests.
+	 * @param int    $status Expected refusal status.
+	 * @param string $range  Range for the follow-up request, or an empty string for a full GET.
+	 */
+	public function test_snapshot_download_rechecks_access_and_archive( string $change, int $status, string $range = 'bytes=4-7' ) {
+		$this->skip_when_capabilities_bypassed();
+		Download_Range_Fixture::load();
+		list( $token ) = $this->link();
+		$url           = MainWP_Backup_Download::redeem_segmented_download( $token );
+		$this->assertIsString( $url );
+		parse_str( wp_parse_url( $url, PHP_URL_QUERY ), $query );
+		$this->assertSame( array( 206, 'arch' ), $this->request_snapshot_archive( $query, 'bytes=0-3' ) );
+
+		$deny_site = fn( $allowed, $type, $site ) => 'site' === $type && $this->site_id === (int) $site ? false : $allowed;
+		try {
+			if ( 'access' === $change ) {
+				add_filter( 'mainwp_currentusercan', $deny_site, 10, 3 );
+			} elseif ( 'size' === $change ) {
+				global $wpdb;
+				$mtime = filemtime( $this->path );
+				$wpdb->delete( MainWP_DB::instance()->get_table_name( 'wp_backup_snapshot' ), array( 'id' => $this->snapshot_id ) );
+				$this->assertNotFalse( file_put_contents( $this->path, 'replacement data' ) );
+				$this->assertTrue( touch( $this->path, $mtime ) );
+			} else {
+				$this->assertTrue( touch( $this->path, filemtime( $this->path ) - 60 ) );
+			}
+
+			$this->assertSame( array( $status, '' ), $this->request_snapshot_archive( $query, $range ) );
+		} finally {
+			remove_filter( 'mainwp_currentusercan', $deny_site );
+		}
+	}
+
+	/**
+	 * Changes that invalidate a signed handoff after redemption.
+	 *
+	 * @return array Request and refusal cases.
+	 */
+	public static function snapshot_changes(): array {
+		return array(
+			'site access revoked' => array( 'access', 403 ),
+			'range size changed'  => array( 'size', 409 ),
+			'range mtime changed' => array( 'mtime', 409 ),
+			'full size changed'   => array( 'size', 409, '' ),
+			'full mtime changed'  => array( 'mtime', 409, '' ),
+		);
+	}
+
+	/** A restore can preserve the recorded size while giving the archive a newer mtime. */
+	public function test_snapshot_download_accepts_mtime_from_before_redemption() {
+		Download_Range_Fixture::load();
+		list( $token ) = $this->link();
+		$this->assertTrue( touch( $this->path, time() + MINUTE_IN_SECONDS ) );
+		$url = MainWP_Backup_Download::redeem_segmented_download( $token );
+		$this->assertIsString( $url );
+		parse_str( wp_parse_url( $url, PHP_URL_QUERY ), $query );
+		$this->assertSame( array( 206, 'arch' ), $this->request_snapshot_archive( $query, 'bytes=0-3' ) );
+	}
+
+	/** A private archive can have a signed link without an associated snapshot. */
+	public function test_private_archive_without_snapshot_still_has_a_lock() {
+		Download_Range_Fixture::load();
+		$file = dirname( $this->path ) . '/unrecorded.zip';
+		file_put_contents( $file, 'archive' );
+		$mtime = filemtime( $file );
+		$query = array(
+			'root'  => 'private',
+			'mwpdl' => 'sites/' . $this->site_id . '/unrecorded.zip',
+			'sig'   => MainWP_System_Utility::get_download_sig(
+				$file,
+				array(
+					'size'  => filesize( $file ),
+					'mtime' => $mtime,
+				)
+			),
+		);
+		$this->assertSame( array( 206, 'arch' ), $this->request_snapshot_archive( $query, 'bytes=0-3' ) );
+		$this->assertTrue( touch( $file, $mtime + MINUTE_IN_SECONDS ) );
+		$this->assertSame( array( 409, '' ), $this->request_snapshot_archive( $query, 'bytes=0-3' ) );
+	}
+
+	/**
+	 * Stop at the refusal status or the end of the real range reader.
+	 *
+	 * @param array  $query Signed URL parameters.
+	 * @param string $range Byte range.
+	 * @return array HTTP status and archive bytes.
+	 */
+	private function request_snapshot_archive( array $query, string $range ): array {
+		$server   = $_SERVER;
+		$get      = $_GET;
+		$request  = $_REQUEST;
+		$property = new \ReflectionProperty( MainWP_System_Handler::class, 'instance' );
+		$original = $property->getValue();
+		$streamer = new class() extends MainWP_System_Handler {
+			/**
+			 * Use the range probe so the production reader cannot end the test process.
+			 *
+			 * @param string $file Requested archive.
+			 */
+			public function upload_file( $file ) {
+				( new Download_Range_Probe() )->upload_file( $file );
+			}
+		};
+
+		$refuse = static function ( $header, $code ) {
+			Download_Range_Probe::$status = $code;
+			throw new \RuntimeException( 'Download refused.' );
+		};
+
+		$_GET                     = wp_slash( $query );
+		$_REQUEST                 = $_GET;
+		$_SERVER['HTTP_RANGE']    = $range;
+		$_SERVER['HTTP_IF_RANGE'] = '';
+
+		Download_Range_Probe::$headers = array();
+		Download_Range_Probe::$status  = 200;
+		add_filter( 'status_header', $refuse, 10, 2 );
+		$property->setValue( null, $streamer );
+		ob_start();
+		try {
+			MainWP_System::instance()->parse_init();
+		} catch ( \RuntimeException $exit ) {
+			$this->assertContains( $exit->getMessage(), array( '', 'Download refused.' ) );
+		} finally {
+			$body = ob_get_clean();
+			$property->setValue( null, $original );
+			remove_filter( 'status_header', $refuse );
+			$_SERVER  = $server;
+			$_GET     = $get;
+			$_REQUEST = $request;
+		}
+		return array( Download_Range_Probe::$status, $body );
 	}
 
 	/** A redeemed token is gone before the streamer can open the file. */

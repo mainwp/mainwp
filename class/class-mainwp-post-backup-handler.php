@@ -1555,10 +1555,12 @@ class MainWP_Post_Backup_Handler extends MainWP_Post_Base_Handler { // phpcs:ign
             $type   = isset( $_POST['type'] ) ? sanitize_text_field( wp_unslash( $_POST['type'] ) ) : '';
             $url    = isset( $_POST['url'] ) ? sanitize_text_field( wp_unslash( $_POST['url'] ) ) : '';
             $local  = isset( $_POST['local'] ) ? sanitize_text_field( wp_unslash( $_POST['local'] ) ) : '';
+            $size   = isset( $_POST['size'] ) && is_numeric( $_POST['size'] ) ? (int) $_POST['size'] : 0;
+            $size   = $size > 0 ? $size : false;
             $result = MainWP_Backup_Executor::with_backup_hold(
                 $site_id,
-                static function () use ( $site_id, $type, $url, $local ) {
-                    return MainWP_Backup_File_Manager::backup_download_file( $site_id, $type, $url, $local );
+                static function () use ( $site_id, $type, $url, $local, $size ) {
+                    return MainWP_Backup_File_Manager::backup_download_file( $site_id, $type, $url, $local, $size );
                 },
                 true
             );

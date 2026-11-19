@@ -87,9 +87,12 @@ class Test_Dashboard_Download_Signature_And_Order extends \WP_UnitTestCase {
     /** Preserve the handler's guards and resolution, replacing only transport and exits. */
     public static function setUpBeforeClass(): void {
         parent::setUpBeforeClass();
-        $method = new \ReflectionMethod( MainWP_System::class, 'parse_init' );
-        $lines  = explode( "\n", file_get_contents( $method->getFileName() ) );
-        $source = "<?php\n" . implode( "\n", array_slice( $lines, $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1 ) );
+        $lines  = explode( "\n", file_get_contents( ( new \ReflectionClass( MainWP_System::class ) )->getFileName() ) );
+        $source = "<?php\n";
+        foreach ( array( 'parse_init', 'refuse_download' ) as $name ) {
+            $method  = new \ReflectionMethod( MainWP_System::class, $name );
+            $source .= implode( "\n", array_slice( $lines, $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1 ) ) . "\n";
+        }
         $code   = '';
         foreach ( token_get_all( $source ) as $token ) {
             if ( ! is_array( $token ) ) {
@@ -259,6 +262,107 @@ class Test_Dashboard_Download_Signature_And_Order extends \WP_UnitTestCase {
         $value[ $field ] = $replacement;
         $this->assertFalse( MainWP_System_Utility::valid_download_sig( $this->files[0], rawurlencode( wp_json_encode( $value ) ) ) );
     }
+
+	/**
+	 * Callers cannot alter or remove the file lock in a signed URL.
+	 *
+	 * @dataProvider tampered_lock_fields
+	 * @param string   $field       Signed field to modify.
+	 * @param int|null $replacement Replacement value, or null to strip the field.
+	 */
+	public function test_tampered_archive_lock_is_refused( $field, $replacement ) {
+		$file  = $this->files[0];
+		$sig   = MainWP_System_Utility::get_download_sig(
+			$file,
+			array(
+				'size'  => filesize( $file ),
+				'mtime' => filemtime( $file ),
+			)
+		);
+		$value = json_decode( rawurldecode( $sig ), true );
+		if ( null === $replacement ) {
+			unset( $value[ $field ] );
+		} else {
+			$value[ $field ] = $replacement;
+		}
+		$result = $this->parse_download(
+			array(
+				'mwpdl' => '0/bulk/a file.zip',
+				'sig'   => rawurlencode( wp_json_encode( $value ) ),
+			)
+		);
+		$this->assertSame( array( 403 ), $result['status'] );
+		$this->assertSame( array(), Download_Order_Transport::$served );
+	}
+
+	/**
+	 * Ways a caller can alter the signed lock.
+	 *
+	 * @return array URL mutations.
+	 */
+	public static function tampered_lock_fields(): array {
+		return array(
+			'edit size'   => array( 'size', 5 ),
+			'edit mtime'  => array( 'mtime', 1 ),
+			'strip size'  => array( 'size', null ),
+			'strip mtime' => array( 'mtime', null ),
+			'downgrade'   => array( 'version', 1 ),
+		);
+	}
+
+	/** Locked snapshot links last a day; every unlocked link keeps the three-hour lifetime. */
+	public function test_locked_links_expire_after_a_day_and_unlocked_after_three_hours() {
+		$file     = $this->files[0];
+		$before   = time();
+		$locked   = json_decode(
+			rawurldecode(
+				MainWP_System_Utility::get_download_sig(
+					$file,
+					array(
+						'size'  => filesize( $file ),
+						'mtime' => filemtime( $file ),
+					)
+				)
+			),
+			true
+		);
+		$unlocked = json_decode( rawurldecode( MainWP_System_Utility::get_download_sig( $file ) ), true );
+		$after    = time();
+		$this->assertSame( 2, $locked['version'] );
+		$this->assertGreaterThanOrEqual( $before + DAY_IN_SECONDS, $locked['expires'] );
+		$this->assertLessThanOrEqual( $after + DAY_IN_SECONDS, $locked['expires'] );
+		$this->assertSame( 1, $unlocked['version'] );
+		$this->assertGreaterThanOrEqual( $before + 3 * HOUR_IN_SECONDS, $unlocked['expires'] );
+		$this->assertLessThanOrEqual( $after + 3 * HOUR_IN_SECONDS, $unlocked['expires'] );
+	}
+
+	/** Authentication and the file lock serve different purposes on every root. */
+	public function test_archive_lock_applies_outside_the_private_root() {
+		$file  = $this->files[0];
+		$mtime = filemtime( $file );
+		$query = array(
+			'mwpdl' => '0/bulk/a file.zip',
+			'sig'   => MainWP_System_Utility::get_download_sig(
+				$file,
+				array(
+					'size'  => filesize( $file ),
+					'mtime' => $mtime,
+				)
+			),
+		);
+		$this->assertTrue( touch( $file, $mtime + MINUTE_IN_SECONDS ) );
+		$this->assertTrue( MainWP_System_Utility::valid_download_sig( $file, $query['sig'] ) );
+		$result = $this->parse_download( $query );
+		$this->assertSame( array( 409 ), $result['status'] );
+		$this->assertSame( 'The backup archive has changed.', $result['body'] );
+		$this->assertSame( array(), Download_Order_Transport::$served );
+
+		$query['sig'] = MainWP_System_Utility::get_download_sig( $file );
+		$this->assertSame( 1, json_decode( rawurldecode( $query['sig'] ), true )['version'] );
+		$result = $this->parse_download( $query );
+		$this->assertSame( array(), $result['status'] );
+		$this->assertSame( array( $file ), Download_Order_Transport::$served );
+	}
 
     /** Correct MACs do not extend an expired credential. */
     public function test_expired_signature_and_missing_file_are_rejected() {

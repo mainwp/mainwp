@@ -402,16 +402,26 @@ class MainWP_Backup_Rights_Surfaces_Test extends MainWP_Abilities_Test_Case {
 		}
 		$_REQUEST = $_GET;
 		$bytes    = null;
+		$status   = null;
+		$refuse   = static function ( $header, $code ) use ( &$status ) {
+			$status = $code;
+			throw new \RuntimeException( 'Download refused.' );
+		};
+		add_filter( 'status_header', $refuse, 10, 2 );
 		try {
 			$property->setValue( null, $streamer );
 			try {
 				MainWP_System::instance()->parse_init();
 			} catch ( \RuntimeException $error ) {
-				$bytes = $error->getMessage();
+				if ( null === $status ) {
+					$bytes = $error->getMessage();
+				}
 			}
 			$this->assertSame( 'application-password' !== $state && 'denied' !== $mode ? 'archive bytes' : null, $bytes );
+			$this->assertSame( 'application-password' !== $state && 'denied' === $mode ? 403 : null, $status );
 		} finally {
 			$property->setValue( null, $original );
+			remove_filter( 'status_header', $refuse );
 			remove_filter( 'mainwp_currentusercan', $filter, 10 );
 		}
 	}

@@ -27,6 +27,66 @@ class MainWP_Backup_Artifact_Download_Test extends MainWP_Abilities_Test_Case {
 	use Backup_Private_Root_Fixture;
 
 	/**
+	 * The manual AJAX workflow must carry its known archive size to the downloader.
+	 *
+	 * @dataProvider manual_download_sizes
+	 * @param mixed     $reported_size Posted size, null when omitted.
+	 * @param int|false $expected_size Expected transfer size.
+	 * @return void
+	 */
+	public function test_manual_ajax_passes_reported_size_to_download( $reported_size, $expected_size ) {
+		wp_set_current_user( $this->factory()->user->create( array( 'role' => 'administrator' ) ) );
+		$website        = $this->make_site( false );
+		$before_post    = $_POST;
+		$before_request = $_REQUEST;
+		$_POST          = array(
+			'site_id'  => $website->id,
+			'type'     => 'full',
+			'url'      => 'backup.tar.gz',
+			'local'    => $this->local_file( $website ),
+			'size'     => $reported_size,
+			'security' => wp_create_nonce( 'mainwp_backup_download_file' ),
+		);
+		if ( null === $reported_size ) {
+			unset( $_POST['size'] );
+		}
+		$_REQUEST = $_POST;
+		$seen     = null;
+		$capture  = static function ( $pre, $url, $file, $size, $renew ) use ( &$seen ) {
+			$seen = array( $size, is_callable( $renew ) );
+			throw new \RuntimeException( 'download-size-observed' );
+		};
+		add_filter( 'mainwp_download_to_file_pre', $capture, 10, 5 );
+		try {
+			\MainWP\Dashboard\MainWP_Post_Backup_Handler::instance()->ajax_mainwp_backup_download_file();
+			$this->fail( 'The manual handler did not reach the downloader.' );
+		} catch ( \RuntimeException $error ) {
+			$this->assertSame( 'download-size-observed', $error->getMessage() );
+		} finally {
+			remove_filter( 'mainwp_download_to_file_pre', $capture, 10 );
+			$_POST    = $before_post;
+			$_REQUEST = $before_request;
+		}
+		$this->assertSame( array( $expected_size, true ), $seen );
+	}
+
+	/**
+	 * Legacy callers and invalid values retain the existing unknown-size behavior.
+	 *
+	 * @return array
+	 */
+	public static function manual_download_sizes() {
+		return array(
+			'known large archive' => array( '3251657114', 3251657114 ),
+			'legacy omitted size' => array( null, false ),
+			'zero'                => array( '0', false ),
+			'negative'            => array( '-1', false ),
+			'malformed'           => array( '3251657114junk', false ),
+			'array'               => array( array( '3251657114' ), false ),
+		);
+	}
+
+	/**
 	 * Isolate native writes.
 	 *
 	 * @return void

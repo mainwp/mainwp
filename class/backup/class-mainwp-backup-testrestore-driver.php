@@ -36,6 +36,9 @@ class MainWP_Backup_TestRestore_Driver { // phpcs:ignore Generic.Classes.Opening
     /** Neutral availability outcome that must not consume the sampler cadence. */
     const ERR_DEFERRED = 'mainwp_testrestore_deferred';
 
+    /** Tear-down left tables in the Test Restore database named in the settings. */
+    const ERR_CLEANUP_FAILED = 'mainwp_testrestore_cleanup_failed';
+
     /**
      * The snapshot did not reconstitute: a dump that would not import, an
      * unreadable archive, or assertions that did not hold.
@@ -249,6 +252,17 @@ class MainWP_Backup_TestRestore_Driver { // phpcs:ignore Generic.Classes.Opening
                     $restores->release_reservation( $reservation );
                 }
             }
+        }
+
+        // Leftover tables make every later run refuse the database, so a pass would hide the one problem the user must act on.
+        $cleanup = $sandbox->cleanup_error();
+        if ( '' !== $cleanup && self::ERR_CLEANUP_FAILED !== $result['error_code'] ) {
+            if ( '' !== (string) $result['error_code'] ) {
+                $result['cause_error_code'] = $result['error_code'];
+            }
+            $result['state']      = self::STATE_FAIL;
+            $result['error']      = esc_html( $cleanup ) . ( empty( $result['error'] ) ? '' : "\n\n" . $result['error'] );
+            $result['error_code'] = self::ERR_CLEANUP_FAILED;
         }
 
         $this->record( $snapshot_id, $result['state'], $result );

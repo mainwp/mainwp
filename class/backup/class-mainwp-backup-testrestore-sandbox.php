@@ -65,11 +65,57 @@ class MainWP_Backup_TestRestore_Sandbox { // phpcs:ignore Generic.Classes.Openin
     const ERR_APPLY = 'mainwp_sandbox_apply_failed';
 
     /**
-     * Scratch database name (mainwp_tr_<token>).
+     * Option holding, per Test Restore database, the tables runs created there and have not
+     * dropped yet. Saved before each CREATE so it outlives a time limit or a killed process.
+     */
+    const CREATED_TABLES_OPTION = 'mainwp_testrestore_created_tables';
+
+    /**
+     * Scratch database name: mainwp_tr_<token>, or the Test Restore database
+     * from the backup settings.
      *
      * @var string
      */
     private $db_name = '';
+
+    /**
+     * Whether db_name is a database the user created and named in the settings.
+     * The sandbox never creates or drops such a database, only its tables.
+     *
+     * @var bool
+     */
+    private $provided_db = false;
+
+    /**
+     * Tables this run created in the provided database: ownership key => name as
+     * the dump wrote it. Tear-down drops only these: the lock keeps other Test
+     * Restore runs out, not other programs using the same database user.
+     *
+     * @var array<string,string>
+     */
+    private $owned_tables = array();
+
+    /**
+     * Whether the server folds table names to lower case (lower_case_table_names
+     * other than 0), so ownership is compared without case.
+     *
+     * @var bool
+     */
+    private $fold_table_case = false;
+
+    /**
+     * Whether this run holds the Test Restore database lock on its connection.
+     *
+     * @var bool
+     */
+    private $holds_lock = false;
+
+    /**
+     * Why tear-down left tables in the provided database, or '' when it did not.
+     *
+     * @var string
+     */
+    private $cleanup_error = '';
 
     /**
      * Sandbox temp directory (absolute, trailing slash).
@@ -97,10 +143,12 @@ class MainWP_Backup_TestRestore_Sandbox { // phpcs:ignore Generic.Classes.Openin
      * extraction or database work happens until bring_up().
      */
     public function __construct() {
-        $token          = strtolower( preg_replace( '/[^a-z0-9]/i', '', wp_generate_password( 16, false ) ) );
-        $token          = '' === $token ? 'x' . substr( (string) md5( uniqid( '', true ) ), 0, 12 ) : substr( $token, 0, 16 );
-        $this->db_name  = 'mainwp_tr_' . $token;
-        $this->temp_dir = MainWP_Backup_Private_Root::staging_path( 'test-restore', $token );
+        $token             = strtolower( preg_replace( '/[^a-z0-9]/i', '', wp_generate_password( 16, false ) ) );
+        $token             = '' === $token ? 'x' . substr( (string) md5( uniqid( '', true ) ), 0, 12 ) : substr( $token, 0, 16 );
+        $provided          = MainWP_Backup_Settings::get_test_restore_database();
+        $this->provided_db = '' !== $provided;
+        $this->db_name     = $this->provided_db ? $provided : 'mainwp_tr_' . $token;
+        $this->temp_dir    = MainWP_Backup_Private_Root::staging_path( 'test-restore', $token );
     }
 
     /**
@@ -116,7 +164,8 @@ class MainWP_Backup_TestRestore_Sandbox { // phpcs:ignore Generic.Classes.Openin
             __( 'The DB_USER account "%s" in the Dashboard wp-config.php needs permission to create and drop its own mainwp_tr_ temporary databases, import backup tables, and read them. Access to the Dashboard database alone is not enough. Ask your hosting provider to grant these permissions. Test Restore stays off until they are available.', 'mainwp' ),
             $user
         ) . "\n\n" . __( 'For built-in backups, your hosting provider can adapt this example to the Dashboard database account and its MySQL account host:', 'mainwp' )
-            . "\nGRANT SELECT, INSERT, DELETE, CREATE, DROP, ALTER, REFERENCES, LOCK TABLES, CREATE TEMPORARY TABLES ON `mainwp\\_tr\\_%`.* TO '" . $sql_user . "'@'account_host';";
+            . "\nGRANT SELECT, INSERT, DELETE, CREATE, DROP, ALTER, REFERENCES, LOCK TABLES, CREATE TEMPORARY TABLES ON `mainwp\\_tr\\_%`.* TO '" . $sql_user . "'@'account_host';"
+            . "\n\n" . __( 'If your host only lets you create databases in its control panel, as cPanel does, create an empty database there, add this user to it with All Privileges, and enter its name in the Test Restore database field in the Built-In Backups settings.', 'mainwp' );
     }
 
     /**
@@ -153,22 +202,33 @@ class MainWP_Backup_TestRestore_Sandbox { // phpcs:ignore Generic.Classes.Openin
             throw new MainWP_Exception( esc_html__( 'The test-restore sandbox needs the mysqli extension, which is not available.', 'mainwp' ), 'mysqli missing', self::ERR_UNSUPPORTED );
         }
 
+        if ( $this->provided_db ) {
+            $invalid = MainWP_Backup_Settings::test_restore_database_error( $this->db_name );
+            if ( '' !== $invalid ) {
+                throw new MainWP_Exception( esc_html( __( 'The Test Restore database in the Built-In Backups settings cannot be used.', 'mainwp' ) . ' ' . $invalid ), 'test restore database name', self::ERR_UNSUPPORTED );
+            }
+        }
+
         $this->mysqli = $this->connect();
 
-        try {
-            // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.RestrictedClasses.mysql__mysqli_query -- self-generated alnum database name; low-level sandbox connection, not $wpdb.
-            $created = @$this->mysqli->query( 'CREATE DATABASE `' . $this->db_name . '` CHARACTER SET utf8mb4' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- privilege probe; failure is handled below.
-            $error   = false === $created ? $this->mysqli->error : '';
-        } catch ( \mysqli_sql_exception $e ) {
-            $created = false;
-            $error   = $e->getMessage();
+        if ( $this->provided_db ) {
+            $this->open_provided_database();
+        } else {
+            try {
+                // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.RestrictedClasses.mysql__mysqli_query -- self-generated alnum database name; low-level sandbox connection, not $wpdb.
+                $created = @$this->mysqli->query( 'CREATE DATABASE `' . $this->db_name . '` CHARACTER SET utf8mb4' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- privilege probe; failure is handled below.
+                $error   = false === $created ? $this->mysqli->error : '';
+            } catch ( \mysqli_sql_exception $e ) {
+                $created = false;
+                $error   = $e->getMessage();
+            }
+            if ( false === $created ) {
+                $this->close_connection();
+                throw new MainWP_Exception( esc_html( __( 'The test-restore sandbox could not create a temporary database on the Dashboard server.', 'mainwp' ) . "\n\n" . self::database_privilege_guidance() ), 'create database: ' . $error, self::ERR_UNSUPPORTED );
+            }
+            $this->created_db = true;
+            $this->mysqli->select_db( $this->db_name );
         }
-        if ( false === $created ) {
-            $this->close_connection();
-            throw new MainWP_Exception( esc_html( __( 'The test-restore sandbox could not create a temporary database on the Dashboard server.', 'mainwp' ) . "\n\n" . self::database_privilege_guidance() ), 'create database: ' . $error, self::ERR_UNSUPPORTED );
-        }
-        $this->created_db = true;
-        $this->mysqli->select_db( $this->db_name );
         $this->apply_restore_session();
 
         $dir = MainWP_Backup_Private_Root::staging_dir( 'test-restore', basename( untrailingslashit( $this->temp_dir ) ) );
@@ -177,6 +237,535 @@ class MainWP_Backup_TestRestore_Sandbox { // phpcs:ignore Generic.Classes.Openin
             throw new MainWP_Exception( esc_html( $dir->get_error_message() ), null, MainWP_Backup_Error_Codes::ERR_PRIVATE_ROOT_UNAVAILABLE );
         }
         $this->protect_parent();
+    }
+
+    /**
+     * Lock, select and check the database named in the settings.
+     *
+     * Hosts such as cPanel only create databases in their control panel and
+     * grant the user rights on that one name, so CREATE DATABASE is not an
+     * option there. The lock lives on the dedicated connection and is released
+     * when it closes, so a run that dies cannot leave it held. The probe writes
+     * and reads a row because cPanel lets a user be granted CREATE and DROP
+     * without INSERT or SELECT.
+     *
+     * @throws MainWP_Exception When the database is busy, unreachable, not empty
+     *                          or does not allow table changes.
+     *
+     * @return void
+     */
+    private function open_provided_database(): void {
+        $user = defined( 'DB_USER' ) ? (string) DB_USER : '';
+        try {
+            // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.RestrictedClasses.mysql__mysqli_query -- md5 hex lock name; low-level sandbox connection, not $wpdb.
+            $locked = $this->mysqli->query( "SELECT GET_LOCK('mainwp_tr_" . md5( strtolower( $this->db_name ) ) . "', 0)" );
+            $row    = $locked instanceof \mysqli_result ? $locked->fetch_row() : null;
+            $error  = $this->mysqli->error;
+        } catch ( \mysqli_sql_exception $e ) {
+            $row   = null;
+            $error = $e->getMessage();
+        }
+        if ( isset( $row[0] ) && '0' === (string) $row[0] ) {
+            $this->close_connection();
+            throw new MainWP_Exception( esc_html__( 'Another Test Restore is using the Test Restore database. This one will try again later.', 'mainwp' ), 'test restore database lock busy', MainWP_Backup_TestRestore_Driver::ERR_DEFERRED );
+        }
+        if ( ! isset( $row[0] ) || '1' !== (string) $row[0] ) {
+            $this->close_connection();
+            throw new MainWP_Exception( esc_html__( 'The test-restore sandbox could not lock the Test Restore database.', 'mainwp' ), 'test restore database lock: ' . $error, self::ERR_UNSUPPORTED );
+        }
+        $this->holds_lock = true;
+
+        /* translators: 1: Dashboard database username from DB_USER, 2: Test Restore database name. */
+        $no_access = sprintf( __( 'The database user "%1$s" cannot open the Test Restore database "%2$s". In cPanel, go to Manage My Databases, check that the database exists, and add this user to it with All Privileges. Then save the Built-In Backups settings so Test Restore checks the database again.', 'mainwp' ), $user, $this->db_name );
+        try {
+            $selected = $this->mysqli->select_db( $this->db_name );
+            $error    = $this->mysqli->error;
+            // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli_query -- fixed statement on the dedicated sandbox connection.
+            $tables = $selected ? $this->mysqli->query( 'SHOW TABLES' ) : false;
+            $error  = $selected ? $this->mysqli->error : $error;
+        } catch ( \mysqli_sql_exception $e ) {
+            $tables = false;
+            $error  = $e->getMessage();
+        }
+        if ( ! ( $tables instanceof \mysqli_result ) ) {
+            $this->tear_down();
+            throw new MainWP_Exception( esc_html( $no_access ), 'select database: ' . $error, self::ERR_UNSUPPORTED );
+        }
+        $count = (int) $tables->num_rows;
+        $tables->free();
+        // A run stopped by a time limit or a killed process leaves its recorded tables; clear those first.
+        try {
+            $left = $this->drop_recorded_leftovers();
+        } catch ( MainWP_Exception $e ) {
+            $this->tear_down();
+            throw $e;
+        }
+        if ( null === $left ) {
+            $this->tear_down();
+            throw new MainWP_Exception( esc_html( $no_access ), 'list tables after clearing an earlier run', self::ERR_UNSUPPORTED );
+        }
+        if ( ! empty( $left ) ) {
+            $this->tear_down();
+            $names = self::table_list( $left );
+            /* translators: 1: Test Restore database name, 2: comma-separated table names. */
+            throw new MainWP_Exception( esc_html( sprintf( __( 'The Test Restore database "%1$s" already has tables that Test Restore did not create: %2$s. Test Restore needs an empty database that nothing else uses. In cPanel, create a new empty database for Test Restore and enter its name in the Built-In Backups settings, or delete those tables in phpMyAdmin if this database is only for Test Restore. Then save the Built-In Backups settings so Test Restore checks the database again.', 'mainwp' ), $this->db_name, $names ) ), 'test restore database not empty: ' . count( $left ) . ' tables', self::ERR_UNSUPPORTED );
+        }
+
+        try {
+            // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli_query -- fixed statement on the dedicated sandbox connection.
+            $fold                  = $this->mysqli->query( 'SELECT @@lower_case_table_names' );
+            $this->fold_table_case = $fold instanceof \mysqli_result && '0' !== (string) ( $fold->fetch_row()[0] ?? '0' );
+        } catch ( \mysqli_sql_exception $e ) {
+            $this->fold_table_case = true;
+        }
+
+        $failed = '';
+        foreach ( $this->probe_steps() as $step => $sql ) {
+            if ( 'create table' === $step ) {
+                try {
+                    $this->remember_table( 'mainwp_tr_probe' );
+                } catch ( MainWP_Exception $e ) {
+                    $this->tear_down();
+                    throw $e;
+                }
+            }
+            try {
+                // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli_query, WordPress.DB.PreparedSQL.NotPrepared -- fixed probe statements on the dedicated sandbox connection.
+                $result = $this->mysqli->query( $sql );
+                $error  = $this->mysqli->error;
+            } catch ( \mysqli_sql_exception $e ) {
+                $result = false;
+                $error  = $e->getMessage();
+            }
+            if ( false === $result || ( 'select' === $step && ( ! ( $result instanceof \mysqli_result ) || 1 !== $result->num_rows ) ) ) {
+                $failed = $step . ': ' . $error;
+                break;
+            }
+            if ( $result instanceof \mysqli_result ) {
+                $result->free();
+            }
+            if ( 'create table' === $step ) {
+                $this->owned_tables[ $this->table_key( 'mainwp_tr_probe' ) ] = 'mainwp_tr_probe';
+            } elseif ( 'drop table' === $step ) {
+                unset( $this->owned_tables[ $this->table_key( 'mainwp_tr_probe' ) ] );
+                $recorded = $this->recorded_tables();
+                if ( null === $recorded || ! $this->write_record( array_diff( $recorded, array( 'mainwp_tr_probe' ) ) ) ) {
+                    $this->tear_down();
+                    throw $this->cleanup_exception( array( 'mainwp_tr_probe' ), 'clear probe record' );
+                }
+            }
+        }
+        if ( '' !== $failed && 0 === strpos( $failed, 'drop table' ) ) {
+            // Creating, filling and reading worked, so a failed DROP is a cleanup problem, never a missing capability.
+            $this->tear_down();
+            if ( '' !== $this->cleanup_error ) {
+                throw new MainWP_Exception( esc_html( $this->cleanup_error ), 'cleanup failed: probe ' . $failed, MainWP_Backup_TestRestore_Driver::ERR_CLEANUP_FAILED );
+            }
+            throw new MainWP_Exception( esc_html__( 'Test Restore could not finish checking the Test Restore database. It will try again on the next run.', 'mainwp' ), 'probe ' . $failed, MainWP_Backup_TestRestore_Driver::ERR_DEFERRED );
+        }
+        if ( '' !== $failed ) {
+            $this->tear_down();
+            /* translators: 1: Dashboard database username from DB_USER, 2: Test Restore database name. */
+            throw new MainWP_Exception( esc_html( sprintf( __( 'The database user "%1$s" cannot create, fill and read tables in the Test Restore database "%2$s". In cPanel, go to Manage My Databases and give this user All Privileges on that database. Then save the Built-In Backups settings so Test Restore checks the database again.', 'mainwp' ), $user, $this->db_name ) ), 'probe ' . $failed, self::ERR_UNSUPPORTED );
+        }
+    }
+
+    /**
+     * Statements the capability probe runs in the provided database, in order (test seam).
+     *
+     * @return array<string,string> Step label => SQL.
+     */
+    protected function probe_steps(): array {
+        return array(
+            // Keyed because hosts with sql_require_primary_key (common on managed MySQL) refuse a table without one.
+            'create table' => 'CREATE TABLE `mainwp_tr_probe` (`id` int NOT NULL PRIMARY KEY)',
+            'insert'       => 'INSERT INTO `mainwp_tr_probe` VALUES (1)',
+            'select'       => 'SELECT `id` FROM `mainwp_tr_probe`',
+            'drop table'   => 'DROP TABLE `mainwp_tr_probe`',
+        );
+    }
+
+    /**
+     * Ownership key for a table name in the provided database.
+     *
+     * @param string $name Table name.
+     *
+     * @return string
+     */
+    private function table_key( string $name ): string {
+        return $this->fold_table_case ? strtolower( $name ) : $name;
+    }
+
+    /**
+     * Option holding this database's created-tables record. One option per server and database,
+     * so a run for a changed setting never rewrites another database's record.
+     *
+     * @return string
+     */
+    private function record_option(): string {
+        return self::CREATED_TABLES_OPTION . '_' . md5( ( defined( 'DB_HOST' ) ? (string) DB_HOST : '' ) . '|' . $this->db_name );
+    }
+
+    /**
+     * Tables runs recorded in this database and have not dropped yet, read from the options
+     * table itself: the options cache of a long request can predate another run's write.
+     *
+     * @return string[]|null Names, or null when the record cannot be read.
+     */
+    private function recorded_tables(): ?array {
+        global $wpdb;
+        $value = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $this->record_option() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- the record must bypass the options cache.
+        if ( '' !== $wpdb->last_error ) {
+            return null;
+        }
+        $names = null === $value ? array() : maybe_unserialize( $value );
+        return is_array( $names ) ? array_values( array_unique( array_filter( $names, 'is_string' ) ) ) : array();
+    }
+
+    /**
+     * Replace this database's created-tables record in the options table.
+     *
+     * @param string[] $names Table names; empty deletes the record.
+     *
+     * @return bool Whether a fresh read returns exactly these names.
+     */
+    private function write_record( array $names ): bool {
+        global $wpdb;
+        $names  = array_values( array_unique( $names ) );
+        $option = $this->record_option();
+        if ( empty( $names ) ) {
+            $wpdb->delete( $wpdb->options, array( 'option_name' => $option ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- the record must bypass the options cache.
+        } else {
+            $wpdb->query( $wpdb->prepare( "INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no') ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)", $option, maybe_serialize( $names ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- the record must bypass the options cache.
+        }
+        wp_cache_delete( $option, 'options' );
+        return $this->recorded_tables() === $names;
+    }
+
+    /**
+     * Add a table to the record before the statement that creates it runs, so a run that dies
+     * part way leaves a list the next run can clean up.
+     *
+     * @param string $name Table name.
+     *
+     * @throws MainWP_Exception When the record cannot be saved.
+     *
+     * @return void
+     */
+    private function remember_table( string $name ): void {
+        // Appending to a failed read would replace the record with this one name and lose the others.
+        $recorded = $this->recorded_tables();
+        if ( null !== $recorded && in_array( $name, $recorded, true ) ) {
+            return;
+        }
+        if ( null === $recorded || ! $this->write_record( array_merge( $recorded, array( $name ) ) ) ) {
+            throw new MainWP_Exception( esc_html__( 'Test Restore could not save the list of tables it creates. It will try again on the next run.', 'mainwp' ), 'created-tables record: ' . $name, MainWP_Backup_TestRestore_Driver::ERR_DEFERRED );
+        }
+    }
+
+    /**
+     * Drop tables an earlier run recorded and left behind.
+     *
+     * Each drop is tried on its own. A name whose drop fails, or a record that cannot be read or
+     * cleared, is a cleanup failure, never a table some other program created.
+     *
+     * @throws MainWP_Exception With the driver's cleanup-failed code when recorded tables or the record remain.
+     *
+     * @return string[]|null Unrecorded tables still in the database, or null when they cannot be listed.
+     */
+    private function drop_recorded_leftovers(): ?array {
+        $recorded = $this->recorded_tables();
+        if ( null === $recorded ) {
+            throw $this->cleanup_exception( array(), 'read created-tables record' );
+        }
+        $failed = array();
+        try {
+            // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli_query -- fixed statement on the dedicated sandbox connection.
+            @$this->mysqli->query( 'SET FOREIGN_KEY_CHECKS=0' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- the drops below report their own failures.
+        } catch ( \mysqli_sql_exception $e ) {
+            unset( $e ); // A dead connection shows up as failed drops below.
+        }
+        foreach ( $recorded as $name ) {
+            try {
+                // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli_query, WordPress.DB.PreparedSQL.NotPrepared -- quoted name of a table an earlier run recorded before creating it.
+                $dropped = @$this->mysqli->query( 'DROP TABLE IF EXISTS `' . str_replace( '`', '``', $name ) . '`' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- a failed drop keeps the name on the record.
+            } catch ( \mysqli_sql_exception $e ) {
+                $dropped = false;
+            }
+            if ( false === $dropped ) {
+                $failed[] = $name;
+            }
+        }
+        if ( ( $failed !== $recorded && ! $this->write_record( $failed ) ) || ! empty( $failed ) ) {
+            throw $this->cleanup_exception( empty( $failed ) ? $recorded : $failed, 'earlier run' );
+        }
+
+        try {
+            // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli_query -- fixed statement on the dedicated sandbox connection.
+            $tables = $this->mysqli->query( 'SHOW TABLES' );
+        } catch ( \mysqli_sql_exception $e ) {
+            $tables = false;
+        }
+        if ( ! ( $tables instanceof \mysqli_result ) ) {
+            return null;
+        }
+        $left = array();
+        while ( $row = $tables->fetch_row() ) { // phpcs:ignore WordPress.CodeAnalysis.AssignmentInCondition.FoundInWhileCondition -- standard mysqli row walk.
+            $left[] = (string) $row[0];
+        }
+        $tables->free();
+        return $left;
+    }
+
+    /**
+     * The exception for tables Test Restore created and could not drop, or a record it could not clear.
+     *
+     * Carries the driver's cleanup-failed code so the scheduler does not cache it as a host that
+     * cannot run Test Restore: the next run tries the cleanup again.
+     *
+     * @param string[] $tables Table names left behind, if known.
+     * @param string   $detail Where cleanup failed.
+     *
+     * @return MainWP_Exception
+     */
+    private function cleanup_exception( array $tables, string $detail ): MainWP_Exception {
+        $this->set_cleanup_error( $tables );
+        return new MainWP_Exception( esc_html( $this->cleanup_error ), 'cleanup failed: ' . $detail, MainWP_Backup_TestRestore_Driver::ERR_CLEANUP_FAILED );
+    }
+
+    /**
+     * Tables a dump statement creates, renames or drops, read from its leading tokens.
+     *
+     * Only CREATE, ALTER and DROP TABLE change which tables exist; the guard has
+     * already refused every other statement that could. Temporary tables are left
+     * out because they end with the connection.
+     *
+     * @param string $statement SQL statement the guard accepted.
+     *
+     * @return array{verb:string,names:string[],rename:string} verb is '' for a statement that changes no table.
+     */
+    private static function statement_tables( string $statement ): array {
+        $none   = array(
+            'verb'   => '',
+            'names'  => array(),
+            'rename' => '',
+        );
+        $tokens = array();
+        foreach ( self::sql_dump_tokens( $statement, true ) as $token ) {
+            if ( empty( $tokens ) && ! in_array( strtoupper( $token ), array( 'CREATE', 'ALTER', 'DROP' ), true ) ) {
+                return $none;
+            }
+            $tokens[] = $token;
+            if ( 2 === count( $tokens ) && 'TABLE' !== strtoupper( $token ) ) {
+                return $none;
+            }
+            if ( count( $tokens ) > 4096 ) {
+                break;
+            }
+        }
+        if ( count( $tokens ) < 3 ) {
+            return $none;
+        }
+
+        $verb  = strtoupper( $tokens[0] );
+        $index = 2;
+        $upper = static function ( int $at ) use ( $tokens ): string {
+            return isset( $tokens[ $at ] ) ? strtoupper( $tokens[ $at ] ) : '';
+        };
+        $read  = static function () use ( $tokens, &$index ): string {
+            $name = $tokens[ $index ] ?? '';
+            if ( '.' === ( $tokens[ $index + 1 ] ?? '' ) ) {
+                $index += 2;
+                $name   = $tokens[ $index ] ?? '';
+            }
+            ++$index;
+            return '' !== $name && '`' === $name[0] ? str_replace( '``', '`', substr( $name, 1, -1 ) ) : $name;
+        };
+
+        if ( 'IF' === $upper( $index ) ) {
+            $index += 'NOT' === $upper( $index + 1 ) ? 3 : 2;
+        }
+        $names = array( $read() );
+        if ( 'DROP' === $verb ) {
+            while ( ',' === ( $tokens[ $index ] ?? '' ) ) {
+                ++$index;
+                $names[] = $read();
+            }
+        }
+        $rename = '';
+        if ( 'ALTER' === $verb ) {
+            $total = count( $tokens );
+            for ( $at = $index; $at < $total; $at++ ) {
+                if ( 'RENAME' === $upper( $at ) && ! in_array( $upper( $at + 1 ), array( 'COLUMN', 'INDEX', 'KEY' ), true ) ) {
+                    $index  = in_array( $upper( $at + 1 ), array( 'TO', 'AS' ), true ) ? $at + 2 : $at + 1;
+                    $rename = $read();
+                    break;
+                }
+            }
+        }
+        return array(
+            'verb'   => $verb,
+            'names'  => $names,
+            'rename' => $rename,
+        );
+    }
+
+    /**
+     * Whether a table exists in the provided database.
+     *
+     * @param string $name Table name.
+     *
+     * @throws MainWP_Exception When the lookup fails.
+     *
+     * @return bool
+     */
+    private function table_exists( string $name ): bool {
+        // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli_query, WordPress.DB.PreparedSQL.NotPrepared -- both values escaped for the dedicated sandbox connection.
+        $result = $this->mysqli->query( "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = '" . $this->mysqli->real_escape_string( $this->db_name ) . "' AND TABLE_NAME = '" . $this->mysqli->real_escape_string( $name ) . "'" );
+        if ( ! ( $result instanceof \mysqli_result ) ) {
+            throw new MainWP_Exception( esc_html__( 'The backup database dump did not import cleanly.', 'mainwp' ), 'table lookup: ' . $this->mysqli->error, self::ERR_APPLY );
+        }
+        $exists = 0 < $result->num_rows;
+        $result->free();
+        return $exists;
+    }
+
+    /**
+     * Run one dump statement in the provided database, keeping table ownership.
+     *
+     * A table this run did not create is never altered or dropped. A dump's
+     * DROP TABLE IF EXISTS for such a table is skipped, and its CREATE TABLE
+     * then stops the import, so another program's table keeps its data.
+     *
+     * @param string $statement SQL statement the guard accepted.
+     *
+     * @throws MainWP_Exception When the statement would change a table this run does not own.
+     *
+     * @return \mysqli_result|bool|null Query result, or null when the statement was skipped.
+     */
+    private function query_owned( string $statement ) {
+        $tables = self::statement_tables( $statement );
+        $owned  = function ( string $name ): bool {
+            return isset( $this->owned_tables[ $this->table_key( $name ) ] );
+        };
+        if ( 'DROP' === $tables['verb'] && count( array_filter( $tables['names'], $owned ) ) !== count( $tables['names'] ) ) {
+            return null;
+        }
+        $conflict = '';
+        if ( 'ALTER' === $tables['verb'] && ! $owned( $tables['names'][0] ) ) {
+            $conflict = $tables['names'][0];
+        } elseif ( 'CREATE' === $tables['verb'] && ! $owned( $tables['names'][0] ) && $this->table_exists( $tables['names'][0] ) ) {
+            $conflict = $tables['names'][0];
+        }
+        if ( '' !== $conflict ) {
+            throw new MainWP_Exception( esc_html__( 'Something other than Test Restore is using the Test Restore database. Enter a database that only Test Restore uses.', 'mainwp' ), 'table not created by this run: ' . $conflict, self::ERR_APPLY );
+        }
+        if ( 'CREATE' === $tables['verb'] ) {
+            $this->remember_table( $tables['names'][0] );
+        } elseif ( 'ALTER' === $tables['verb'] && '' !== $tables['rename'] ) {
+            $this->remember_table( $tables['rename'] );
+        }
+
+        // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli_query, WordPress.DB.PreparedSQL.NotPrepared -- dump statements cannot use placeholders; the guard limits their scope.
+        $result = $this->mysqli->query( $statement );
+        if ( false === $result || 0 !== $this->mysqli->errno ) {
+            return $result;
+        }
+        if ( 'CREATE' === $tables['verb'] ) {
+            $this->owned_tables[ $this->table_key( $tables['names'][0] ) ] = $tables['names'][0];
+        } elseif ( 'DROP' === $tables['verb'] ) {
+            foreach ( $tables['names'] as $name ) {
+                unset( $this->owned_tables[ $this->table_key( $name ) ] );
+            }
+        } elseif ( 'ALTER' === $tables['verb'] && '' !== $tables['rename'] ) {
+            unset( $this->owned_tables[ $this->table_key( $tables['names'][0] ) ] );
+            $this->owned_tables[ $this->table_key( $tables['rename'] ) ] = $tables['rename'];
+        }
+        return $result;
+    }
+
+    /**
+     * Drop the tables this run created or recorded in the provided database, continuing
+     * past a failed drop. A name that fails stays on the record for the next run.
+     *
+     * @return void
+     */
+    private function drop_created_tables(): void {
+        $left     = array();
+        $recorded = $this->recorded_tables();
+        $names    = array_values( array_unique( array_merge( array_values( $this->owned_tables ), (array) $recorded ) ) );
+        try {
+            // A dump that failed between LOCK TABLES and UNLOCK TABLES leaves table locks that refuse DROP for every other table. The GET_LOCK lock is separate and stays held.
+            // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli_query -- fixed statement on the dedicated sandbox connection.
+            @$this->mysqli->query( 'UNLOCK TABLES' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- best-effort tear-down.
+            // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli_query -- fixed statement on the dedicated sandbox connection.
+            @$this->mysqli->query( 'SET FOREIGN_KEY_CHECKS=0' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- best-effort tear-down.
+        } catch ( \mysqli_sql_exception $e ) {
+            unset( $e ); // A dead connection shows up as failed drops below.
+        }
+        // Drop by the names the dump used: the server folds case with its own rules, which PHP cannot reproduce for non-ASCII names.
+        foreach ( $names as $name ) {
+            try {
+                // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli_query, WordPress.DB.PreparedSQL.NotPrepared -- quoted name of a table this run created.
+                $dropped = @$this->mysqli->query( 'DROP TABLE IF EXISTS `' . str_replace( '`', '``', $name ) . '`' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- failures are collected below.
+            } catch ( \mysqli_sql_exception $e ) {
+                $dropped = false;
+            }
+            if ( false === $dropped ) {
+                $left[] = $name;
+            }
+        }
+        // A record that cannot be cleared would make the next run treat these names as left over, so it counts as a cleanup failure too.
+        if ( ( null === $recorded || $recorded !== $left ) && ! $this->write_record( $left ) && empty( $left ) ) {
+            $left = $names;
+        }
+        if ( ! empty( $left ) ) {
+            $this->set_cleanup_error( $left );
+        }
+    }
+
+    /**
+     * Record the tables tear-down could not drop.
+     *
+     * @param string[] $tables Table names left in the provided database.
+     *
+     * @return void
+     */
+    private function set_cleanup_error( array $tables ): void {
+        MainWP_Logger::instance()->warning( 'Test restore could not drop tables it created in the Test Restore database: ' . implode( ', ', $tables ) );
+        if ( empty( $tables ) ) {
+            /* translators: %s: Test Restore database name. */
+            $this->cleanup_error = sprintf( __( 'Test Restore could not delete the tables it created in the Test Restore database "%s", so this result does not count. Empty that database in phpMyAdmin, then save the Built-In Backups settings so Test Restore checks it again.', 'mainwp' ), $this->db_name );
+            return;
+        }
+        // The instruction comes before the names: the stored result is cut at 1,000 bytes.
+        /* translators: 1: Test Restore database name, 2: comma-separated table names. */
+        $this->cleanup_error = sprintf( __( 'Test Restore could not delete tables it created in the Test Restore database "%1$s", so this result does not count. Empty that database in phpMyAdmin, then save the Built-In Backups settings so Test Restore checks it again. Tables left: %2$s.', 'mainwp' ), $this->db_name, self::table_list( $tables ) );
+    }
+
+    /**
+     * Up to ten table names for a message, then how many more there are.
+     *
+     * @param string[] $tables Table names.
+     *
+     * @return string
+     */
+    private static function table_list( array $tables ): string {
+        $shown = implode( ', ', array_slice( $tables, 0, 10 ) );
+        if ( count( $tables ) <= 10 ) {
+            return $shown;
+        }
+        /* translators: 1: comma-separated table names, 2: number of further tables. */
+        return sprintf( __( '%1$s and %2$d more', 'mainwp' ), $shown, count( $tables ) - 10 );
+    }
+
+    /**
+     * Why the last tear-down left tables in the provided database, or '' when it did not.
+     *
+     * @return string Plain text; escape when rendering.
+     */
+    public function cleanup_error(): string {
+        return $this->cleanup_error;
     }
 
     /**
@@ -368,8 +957,15 @@ class MainWP_Backup_TestRestore_Sandbox { // phpcs:ignore Generic.Classes.Openin
         try {
             foreach ( self::split_sql_dump( $sql ) as $statement ) {
                 self::guard_sql_statement( $statement, $this->db_name );
-                // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli_query, WordPress.DB.PreparedSQL.NotPrepared -- dump statements cannot use placeholders; the guard limits their scope.
-                $result = $this->mysqli->query( $statement );
+                if ( $this->provided_db ) {
+                    $result = $this->query_owned( $statement );
+                    if ( null === $result ) {
+                        continue;
+                    }
+                } else {
+                    // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli_query, WordPress.DB.PreparedSQL.NotPrepared -- dump statements cannot use placeholders; the guard limits their scope.
+                    $result = $this->mysqli->query( $statement );
+                }
                 if ( false === $result || 0 !== $this->mysqli->errno ) {
                     throw new MainWP_Exception( esc_html__( 'The backup database dump did not import cleanly.', 'mainwp' ), 'import: ' . $this->mysqli->error, self::ERR_APPLY );
                 }
@@ -737,6 +1333,13 @@ class MainWP_Backup_TestRestore_Sandbox { // phpcs:ignore Generic.Classes.Openin
                 @$this->mysqli->query( 'DROP DATABASE IF EXISTS `' . $this->db_name . '`' );
                 $this->created_db = false;
             }
+            // Recorded tables are dropped only under this run's lock.
+            $recorded = $this->holds_lock ? $this->recorded_tables() : array();
+            if ( $this->holds_lock && ( ! empty( $this->owned_tables ) || null === $recorded || ! empty( $recorded ) ) ) {
+                $this->drop_created_tables();
+            }
+            $this->owned_tables = array();
+            $this->holds_lock   = false;
             $this->close_connection();
         }
 
@@ -766,7 +1369,7 @@ class MainWP_Backup_TestRestore_Sandbox { // phpcs:ignore Generic.Classes.Openin
      *                                            when it cannot.
      */
     public static function probe_capability(): array {
-        $sandbox = new self();
+        $sandbox = new static();
         try {
             $sandbox->bring_up();
             return array(

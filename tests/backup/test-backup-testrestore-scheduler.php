@@ -424,6 +424,54 @@ class MainWP_Backup_TestRestore_Scheduler_Test extends MainWP_Abilities_Test_Cas
 	}
 
 	/**
+	 * A cleanup failure the probe found is saved on the snapshot before the download starts, and a
+	 * download that then runs out of time does not replace it with "unavailable".
+	 *
+	 * @return void
+	 */
+	public function test_cleanup_reason_is_saved_before_download_and_survives_a_timeout() {
+		$now       = time();
+		$id        = $this->insert_snapshot( $this->create_test_site(), $now - 100 );
+		$scheduler = new class() extends Testable_TestRestore_Scheduler {
+			/**
+			 * Snapshot state when the download would start.
+			 *
+			 * @var string
+			 */
+			public $state_at_verify = '';
+
+			/**
+			 * Note the saved state, then run the stubbed verify.
+			 *
+			 * @param int   $snapshot_id Snapshot id.
+			 * @param float $deadline    Deadline.
+			 *
+			 * @return array
+			 */
+			protected function verify( int $snapshot_id, float $deadline ): array {
+				$this->state_at_verify = (string) MainWP_Backup_Snapshots::instance()->get_snapshot_by_id( $snapshot_id )->test_restore_state;
+				return parent::verify( $snapshot_id, $deadline );
+			}
+		};
+		$reason    = new \ReflectionProperty( MainWP_Backup_TestRestore_Scheduler::class, 'cleanup_reason' );
+		$reason->setAccessible( true );
+		$reason->setValue( $scheduler, 'Test Restore could not delete tables it created in the Test Restore database "acct_tr", so this result does not count. Empty that database in phpMyAdmin.' );
+		$scheduler->verify_result = array(
+			'state'      => 'fail',
+			'error_code' => MainWP_Backup_TestRestore_Driver::ERR_DEADLINE_EXCEEDED,
+		);
+
+		$scheduler->process_pending_jobs( 120, $now );
+
+		$this->assertSame( MainWP_Backup_TestRestore_Driver::STATE_FAIL, $scheduler->state_at_verify, 'Saved before the download starts.' );
+		$snapshot = MainWP_Backup_Snapshots::instance()->get_snapshot_by_id( $id );
+		$this->assertSame( MainWP_Backup_TestRestore_Driver::STATE_FAIL, (string) $snapshot->test_restore_state );
+		$details = MainWP_Backup_Snapshots::instance()->get_test_restore_details( $snapshot );
+		$this->assertSame( MainWP_Backup_TestRestore_Driver::ERR_CLEANUP_FAILED, $details['error_code'] );
+		$this->assertStringContainsString( 'Empty that database', $details['error'] );
+	}
+
+	/**
 	 * Storage repair can be retried next tick instead of waiting a month.
 	 */
 	public function test_private_root_probe_failure_is_not_cached() {

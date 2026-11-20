@@ -240,9 +240,12 @@ class MainWP_Backup_TestRestore_Driver_Test extends MainWP_Abilities_Test_Case {
 	 * @return bool
 	 */
 	private function db_exists( $name ) {
-		global $wpdb;
-		$found = $wpdb->get_var( $wpdb->prepare( 'SHOW DATABASES LIKE %s', $name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- server-level existence probe.
-		return null !== $found;
+		// Not through $wpdb: it runs inside the test transaction, and MySQL 8 hides databases created after its snapshot.
+		$admin  = $this->connect();
+		$result = $admin->query( "SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '" . $admin->real_escape_string( $name ) . "'" );
+		$found  = $result instanceof \mysqli_result && 1 === $result->num_rows;
+		$admin->close();
+		return $found;
 	}
 
 	/**
@@ -1235,5 +1238,123 @@ class MainWP_Backup_TestRestore_Driver_Test extends MainWP_Abilities_Test_Case {
 			delete_option( 'mainwp_enableNativeBackups' );
 			delete_option( \MainWP\Dashboard\MainWP_Backup_TestRestore_Scheduler::CAPABILITY_OPTION );
 		}
+	}
+
+	/**
+	 * A dump that fails inside LOCK TABLES still leaves the named database empty, so the next run can use it.
+	 */
+	public function test_failed_import_inside_table_lock_leaves_named_database_empty(): void {
+		$admin    = $this->connect();
+		$database = 'mainwp_tr_fx' . strtolower( wp_generate_password( 10, false ) );
+		$this->assertTrue( $admin->query( 'CREATE DATABASE `' . $database . '`' ), (string) $admin->error );
+		update_option( \MainWP\Dashboard\MainWP_Backup_Settings::TEST_RESTORE_DATABASE_OPTION, $database );
+		try {
+			$bad = $this->write_db_dump(
+				'locked.sql.gz',
+				$this->sentinel_sql()
+				// The locked table sorts after the sentinel: dropping the locked table first would end the lock and hide the failure.
+				. "CREATE TABLE wp_tr_zlocked (id INT NOT NULL);\n"
+				. "LOCK TABLES wp_tr_zlocked WRITE;\n"
+				. "INSERT INTO wp_tr_zlocked (no_such_column) VALUES (1);\n"
+				. "UNLOCK TABLES;\n"
+			);
+			$failed = MainWP_Backup_TestRestore_Driver::instance()->verify_snapshot( $this->record_db( 'locked.sql.gz', $bad ) );
+			$this->assertSame( 'fail', $failed['state'] );
+			$this->assertSame( MainWP_Backup_TestRestore_Sandbox::ERR_APPLY, $failed['error_code'], 'The import error is reported as-is when cleanup worked.' );
+			$this->assertSame( 0, (int) $admin->query( "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '" . $database . "'" )->fetch_row()[0], 'Both imported tables are dropped although the dump stopped inside its table lock.' );
+
+			$good   = $this->write_db_dump( 'good.sql.gz', $this->sentinel_sql() );
+			$passed = MainWP_Backup_TestRestore_Driver::instance()->verify_snapshot( $this->record_db( 'good.sql.gz', $good ) );
+			$this->assertSame( 'pass', $passed['state'], 'The next run uses the same database: ' . (string) $passed['error'] );
+			$this->assertSame( $database, $passed['sandbox']['db_name'] );
+			$this->assertTrue( $this->db_exists( $database ) );
+		} finally {
+			$admin->query( 'DROP DATABASE IF EXISTS `' . $database . '`' );
+			$admin->close();
+			delete_option( \MainWP\Dashboard\MainWP_Backup_Settings::TEST_RESTORE_DATABASE_OPTION );
+		}
+	}
+
+	/**
+	 * A run whose tear-down left tables never reports pass, and keeps the import error it had.
+	 *
+	 * @dataProvider cleanup_failures
+	 * @param string $sql        Dump body.
+	 * @param string $cause_code Error code the run had before cleanup failed, '' for none.
+	 */
+	public function test_cleanup_failure_fails_the_run( string $sql, string $cause_code ): void {
+		$driver          = new Testable_TestRestore_Driver();
+		$driver->sandbox = new class() extends MainWP_Backup_TestRestore_Sandbox {
+			/**
+			 * Report tables left behind.
+			 *
+			 * @return string
+			 */
+			public function cleanup_error(): string {
+				return 'Test Restore could not delete the tables it created in the Test Restore database "acct_tr".';
+			}
+		};
+		$dump            = $this->write_db_dump( 'cleanup.sql.gz', $sql );
+		$snapshot_id     = $this->record_db( 'cleanup.sql.gz', $dump );
+
+		$result = $driver->verify_snapshot( $snapshot_id );
+
+		$this->assertSame( 'fail', $result['state'] );
+		$this->assertSame( MainWP_Backup_TestRestore_Driver::ERR_CLEANUP_FAILED, $result['error_code'] );
+		$this->assertStringStartsWith( 'Test Restore could not delete the tables', wp_specialchars_decode( $result['error'], ENT_QUOTES ) );
+		if ( '' === $cause_code ) {
+			$this->assertArrayNotHasKey( 'cause_error_code', $result );
+		} else {
+			$this->assertSame( $cause_code, $result['cause_error_code'] );
+			$this->assertStringContainsString( 'did not import cleanly', $result['error'], 'The import error stays in the message.' );
+		}
+		$snapshot = MainWP_Backup_Snapshots::instance()->get_snapshot_by_id( $snapshot_id );
+		$this->assertSame( 'fail', (string) $snapshot->test_restore_state );
+	}
+
+	/**
+	 * Runs that would pass, and that already failed, before cleanup.
+	 *
+	 * @return array
+	 */
+	public function cleanup_failures(): array {
+		return array(
+			'would pass'    => array( $this->sentinel_sql(), '' ),
+			'import failed' => array( "CREATE TABLE oops ( this is not valid sql ;;;\n", MainWP_Backup_TestRestore_Sandbox::ERR_APPLY ),
+		);
+	}
+
+	/**
+	 * Record a database-only snapshot.
+	 *
+	 * @param string $file Archive basename.
+	 * @param string $path Archive path.
+	 *
+	 * @return int Snapshot id.
+	 */
+	private function record_db( string $file, string $path ): int {
+		return $this->record(
+			'db',
+			array(
+				array(
+					'file' => $file,
+					'size' => filesize( $path ),
+					'role' => 'db',
+					'path' => $path,
+				),
+			)
+		);
+	}
+
+	/**
+	 * A connection outside $wpdb's test transaction, using the sandbox's own DB_HOST parsing.
+	 *
+	 * @return \mysqli
+	 */
+	private function connect(): \mysqli {
+		$sandbox = ( new \ReflectionClass( MainWP_Backup_TestRestore_Sandbox::class ) )->newInstanceWithoutConstructor();
+		$connect = new \ReflectionMethod( $sandbox, 'connect' );
+		$connect->setAccessible( true );
+		return $connect->invoke( $sandbox );
 	}
 }

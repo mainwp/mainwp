@@ -42,6 +42,7 @@
             "@test:remote-mcp",
             "@test:rest-key-auth"
         ],
+        "test-js:plugin-activation": "node tests/js/test-incompatible-activation-tooltip.js",
         "test:dashboard": "phpunit --testsuite=\"MainWP Dashboard Test Suite\"",
         "test:abilities": "phpunit --testsuite=Abilities",
         "test:backup": "phpunit --testsuite=Backup",

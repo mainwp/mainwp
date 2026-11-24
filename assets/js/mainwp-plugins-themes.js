@@ -2,6 +2,104 @@
 
 globalThis.mainwpVars = globalThis.mainwpVars || {};
 
+// Unavailable activations explain their requirements without becoming actionable.
+jQuery(function () {
+    const buttonSelector = '.mainwp-incompatible-activation[aria-disabled="true"]';
+    const popupSelector = '.mainwp-activation-compatibility-tooltip';
+    let activeButton = null;
+    let hideTimer;
+
+    const hide = function () {
+        clearTimeout(hideTimer);
+        if (activeButton) {
+            jQuery(activeButton).popup('hide');
+            activeButton = null;
+        }
+    };
+
+    const show = function (button) {
+        clearTimeout(hideTimer);
+        if (activeButton && activeButton !== button) {
+            hide();
+        }
+        const popup = document.getElementById(button.getAttribute('aria-describedby'));
+        if (!popup) {
+            return;
+        }
+        const $button = jQuery(button);
+        if (!$button.data('mainwp-activation-compatibility-popup')) {
+            $button.popup({
+                on: 'manual',
+                popup: jQuery(popup),
+                position: 'left center',
+                lastResort: true,
+                closable: false,
+                hideOnScroll: false,
+                duration: 100,
+                transition: 'fade'
+            });
+            $button.data('mainwp-activation-compatibility-popup', true);
+        }
+        activeButton = button;
+        $button.popup('show');
+    };
+
+    const scheduleHide = function () {
+        clearTimeout(hideTimer);
+        // Give the pointer time to cross the gap between the button and popup.
+        hideTimer = setTimeout(function () {
+            if (!activeButton) {
+                return;
+            }
+            const popup = document.getElementById(activeButton.getAttribute('aria-describedby'));
+            if (document.activeElement !== activeButton && !activeButton.matches(':hover') && !popup?.matches(':hover')) {
+                hide();
+            }
+        }, 150);
+    };
+
+    jQuery(document)
+        .on('focusin.mainwpActivationCompatibility mouseenter.mainwpActivationCompatibility', buttonSelector, function () {
+            show(this);
+        })
+        .on('focusout.mainwpActivationCompatibility mouseleave.mainwpActivationCompatibility', buttonSelector, scheduleHide)
+        .on('mouseenter.mainwpActivationCompatibility', popupSelector, function () {
+            clearTimeout(hideTimer);
+        })
+        .on('mouseleave.mainwpActivationCompatibility', popupSelector, scheduleHide)
+        .on('click.mainwpActivationCompatibility', buttonSelector, function (event) {
+            event.preventDefault();
+            event.stopPropagation();
+            this.focus();
+            show(this);
+        })
+        .on('keydown.mainwpActivationCompatibility', buttonSelector, function (event) {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                event.stopPropagation();
+                show(this);
+            }
+        })
+        .on('keydown.mainwpActivationCompatibility', function (event) {
+            if (event.key === 'Escape' && activeButton) {
+                event.preventDefault();
+                event.stopPropagation();
+                hide();
+            }
+        })
+        .on('pointerdown.mainwpActivationCompatibility', function (event) {
+            if (!activeButton) {
+                return;
+            }
+            const popup = document.getElementById(activeButton.getAttribute('aria-describedby'));
+            if (!activeButton.contains(event.target) && !popup?.contains(event.target)) {
+                hide();
+            }
+        });
+
+    jQuery(window).on('resize.mainwpActivationCompatibility scroll.mainwpActivationCompatibility', hide);
+});
+
 //Ignore plugin
 jQuery(function () {
     jQuery(document).on('click', 'input[name="plugins"]', function () {

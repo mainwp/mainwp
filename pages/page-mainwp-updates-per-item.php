@@ -189,8 +189,8 @@ class MainWP_Updates_Per_Item { // phpcs:ignore Generic.Classes.OpeningBraceSame
 
                                         $tz_info = MainWP_Updates::get_site_tz_info( $website );
 
-                                        $compatible_php = isset( $plugin_upgrade['wp_compatible'] ) ? $plugin_upgrade['wp_compatible'] : true;
-                                        $compatible_wp  = isset( $plugin_upgrade['php_compatible'] ) ? $plugin_upgrade['php_compatible'] : true;
+                                        $compatible_php = isset( $plugin_upgrade['php_compatible'] ) ? $plugin_upgrade['php_compatible'] : true;
+                                        $compatible_wp  = isset( $plugin_upgrade['wp_compatible'] ) ? $plugin_upgrade['wp_compatible'] : true;
 
                                         ?>
                                         <tr site_id="<?php echo esc_attr( $website->id ); ?>" site_name="<?php echo esc_attr( rawurlencode( stripslashes( $website->name ) ) ); ?>" site_url="<?php echo esc_attr( $website->url ); ?>" plugin_slug="<?php echo esc_attr( $plugin_name ); ?>" plugin_name="<?php echo esc_attr( $plugin_upgrade['Name'] ); ?>" last-version="<?php echo esc_attr( rawurlencode( $last_version ) ); ?>" updated="0" <?php echo $first_wpplugin ? 'open-wpplugin-siteid="' . intval( $website->id ) . '"' : ''; ?> tz-info="<?php echo esc_attr( $tz_info ); ?>">
@@ -283,6 +283,30 @@ class MainWP_Updates_Per_Item { // phpcs:ignore Generic.Classes.OpeningBraceSame
             }
         }
         return $msg;
+    }
+
+
+    /**
+     * Get the incompatibility message for a plugin update.
+     *
+     * @param bool $compatible_php Whether the new plugin version is compatible with the current PHP version.
+     * @param bool $compatible_wp  Whether the new plugin version is compatible with the current WordPress version.
+     *
+     * @return string
+     */
+    public static function get_incompatible_update_message( $compatible_php, $compatible_wp ) {
+
+        if ( $compatible_php && $compatible_wp ) {
+            return '';
+        }
+
+        if ( ! $compatible_php && ! $compatible_wp ) {
+            return __( 'The new version of this plugin is not compatible with your current versions of WordPress and PHP.', 'mainwp' );
+        } elseif ( ! $compatible_wp ) {
+            return __( 'The new version of this plugin is not compatible with your current version of WordPress.', 'mainwp' );
+        }
+
+        return __( 'The new version of this plugin is not compatible with your current version of PHP.', 'mainwp' );
     }
 
     /**

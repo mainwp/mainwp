@@ -43,6 +43,14 @@ class MainWP_Manage_Backups_Handler { // phpcs:ignore Generic.Classes.OpeningBra
     const NEW_TASK_RETENTION_COUNT = 7;
 
     /**
+     * Option name prefix, followed by the task id, holding the state of the
+     * task's latest deletion attempt.
+     *
+     * @var string
+     */
+    const TASK_DELETION_OPTION = 'mainwp_backup_task_deletion_';
+
+    /**
      * Instance variable.
      *
      * @var null $instance.
@@ -2290,9 +2298,114 @@ class MainWP_Manage_Backups_Handler { // phpcs:ignore Generic.Classes.OpeningBra
         //phpcs:enable WordPress.Security.NonceVerification.Missing
         $result = $dry_run ? MainWP_Backup_Operations::preview_task_delete( $id, $delete_snapshots, 'ui' ) : MainWP_Backup_Operations::delete_task( $id, $delete_snapshots, 'ui' );
         if ( $dry_run && ! is_wp_error( $result ) ) {
-            $result = $result['can_proceed'] ? array( 'warnings' => $result['warnings'] ) : array( 'error' => implode( ' ', array_column( $result['refusals'], 'message' ) ) );
+            $result = $result['can_proceed'] ? static::task_delete_preview_payload( $result ) : array( 'error' => implode( ' ', array_column( $result['refusals'], 'message' ) ) );
         }
         wp_send_json( static::task_ajax_result( $result, 'remove', $id ) );
+    }
+
+    /**
+     * The confirmation dialog shows what the delete removes, so the preview
+     * keeps its totals and listed snapshots instead of only its warnings.
+     *
+     * @param array $preview Result of MainWP_Backup_Operations::preview_task_delete().
+     * @return array AJAX payload.
+     */
+    private static function task_delete_preview_payload( array $preview ): array {
+        $effect = $preview['would_affect'];
+        $cloud  = array();
+        foreach ( $effect['cloud_copies'] as $copy ) {
+            $cloud[ $copy['snapshot_id'] ][] = null === $copy['destination_name'] ? __( 'Removed destination', 'mainwp' ) : html_entity_decode( (string) $copy['destination_name'], ENT_QUOTES );
+        }
+        $types = array(
+            'full'        => __( 'Full', 'mainwp' ),
+            'db'          => __( 'Database', 'mainwp' ),
+            'incremental' => __( 'Incremental', 'mainwp' ),
+            'files'       => __( 'Files Only', 'mainwp' ),
+        );
+        $sites = array();
+        $rows  = array();
+        foreach ( $effect['snapshots'] as $snapshot ) {
+            $site_id = (int) $snapshot['site_id'];
+            if ( ! isset( $sites[ $site_id ] ) ) {
+                // History can outlive the site; the purge still removes those snapshots.
+                $website           = MainWP_DB::instance()->get_website_by_id_unscoped( $site_id );
+                $sites[ $site_id ] = $website ? html_entity_decode( (string) $website->name, ENT_QUOTES ) : __( 'Removed site', 'mainwp' );
+            }
+            $rows[] = array(
+                'site'    => $sites[ $site_id ],
+                'type'    => $types[ $snapshot['type'] ] ?? (string) $snapshot['type'],
+                'created' => MainWP_Utility::format_timestamp( MainWP_Utility::get_timestamp( (int) $snapshot['created_at'] ) ),
+                'cloud'   => implode( ', ', array_unique( $cloud[ $snapshot['id'] ] ?? array() ) ),
+            );
+        }
+
+        $summary = array();
+        if ( ! $effect['delete_snapshots'] ) {
+            $summary[] = __( 'The snapshots are kept.', 'mainwp' );
+        } elseif ( 0 === $effect['snapshot_count'] ) {
+            $summary[] = __( 'This task has no snapshots to delete.', 'mainwp' );
+        } else {
+            /* translators: %s: number of snapshots. */
+            $line = sprintf( _n( 'This also deletes %s snapshot.', 'This also deletes %s snapshots.', $effect['snapshot_count'], 'mainwp' ), number_format_i18n( $effect['snapshot_count'] ) );
+            if ( $effect['delete_cloud_copies'] && $effect['cloud_copy_count'] > 0 ) {
+                /* translators: %s: number of cloud copies. */
+                $line .= ' ' . sprintf( _n( 'Their %s cloud upload is removed from the storage destinations too, including any upload that has not finished.', 'Their %s cloud uploads are removed from the storage destinations too, including any upload that has not finished.', $effect['cloud_copy_count'], 'mainwp' ), number_format_i18n( $effect['cloud_copy_count'] ) );
+            } elseif ( ! $effect['delete_cloud_copies'] ) {
+                $line .= ' ' . __( 'Their cloud copies are kept because the task does not have Remove cloud copies too turned on.', 'mainwp' );
+            }
+            $summary[] = $line;
+            if ( $effect['snapshots_truncated'] ) {
+                /* translators: 1: number of listed snapshots, 2: total number of snapshots. */
+                $summary[] = sprintf( __( 'The list shows the first %1$s of %2$s snapshots.', 'mainwp' ), number_format_i18n( count( $rows ) ), number_format_i18n( $effect['snapshot_count'] ) );
+            }
+            if ( $effect['cloud_copies_truncated'] ) {
+                // Cloud copies are capped separately from snapshots, so a listed snapshot can miss its destinations.
+                $summary[] = __( 'The Cloud copies column can be incomplete because the preview reads only the first 500 cloud copies.', 'mainwp' );
+            }
+        }
+
+        return array(
+            'warnings'  => $preview['warnings'],
+            'summary'   => $summary,
+            'snapshots' => $rows,
+        );
+    }
+
+    /**
+     * MySQL holds this lock for the deleting request's connection and drops
+     * it when that request ends, including a request killed by a time limit.
+     *
+     * @param int $task_id Task id.
+     * @return string Lock name, unique to this Dashboard's database and table prefix.
+     */
+    private static function task_deletion_lock( int $task_id ): string {
+        global $wpdb;
+        return 'mainwp-backup-delete-' . md5( DB_NAME . ':' . $wpdb->prefix . ':' . $task_id );
+    }
+
+    /**
+     * A delete can outlive the browser request that started it, so a reload
+     * reads the outcome here instead of starting the purge again.
+     *
+     * @param int $task_id Task id.
+     * @return array|null Null when no deletion was attempted. Otherwise status is running, stopped (the request ended
+     *                    before finishing) or failed, with started and, for failed, message.
+     */
+    public static function task_deletion_status( int $task_id ): ?array {
+        $state = get_option( static::TASK_DELETION_OPTION . $task_id );
+        if ( ! is_array( $state ) || ! in_array( $state['status'] ?? '', array( 'running', 'failed' ), true ) ) {
+            return null;
+        }
+        if ( 'running' === $state['status'] ) {
+            global $wpdb;
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- advisory lock, no table involved.
+            $holder = $wpdb->get_var( $wpdb->prepare( 'SELECT IS_USED_LOCK(%s)', static::task_deletion_lock( $task_id ) ) );
+            // A failed lookup leaves the state as running rather than inviting a second purge.
+            if ( null === $holder && '' === $wpdb->last_error ) {
+                $state['status'] = 'stopped';
+            }
+        }
+        return $state;
     }
 
     /**
@@ -2309,7 +2422,8 @@ class MainWP_Manage_Backups_Handler { // phpcs:ignore Generic.Classes.OpeningBra
      * @param bool $delete_snapshots Whether to purge the task's snapshots too.
      *
      * @param bool $manual_override Whether the confirmation exposed the remote minimum warning.
-     * @return array Response payload: result | error | notask.
+     * @return array Response payload: result | error | notask. An error from a deletion already in progress
+     *               also sets deleting.
      *
      * @uses \MainWP\Dashboard\MainWP_DB_Backup::get_backup_task_by_id()
      * @uses \MainWP\Dashboard\MainWP_Backup_Retention_Executor::purge_snapshots_for_task()
@@ -2358,6 +2472,70 @@ class MainWP_Manage_Backups_Handler { // phpcs:ignore Generic.Classes.OpeningBra
             return array( 'error' => esc_html__( 'This backup task is still running. Wait for the run to finish, or use Reset if it is stuck, then delete the task.', 'mainwp' ) );
         }
 
+        // A large purge can outlast the browser request. A second Delete from
+        // a reload, another tab or an Ability call must not start a parallel
+        // purge of the same task while the first request is still working.
+        global $wpdb;
+        $lock = static::task_deletion_lock( (int) $task->id );
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- advisory lock, no table involved.
+        $locked = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 0)', $lock ) );
+        if ( '1' !== (string) $locked ) {
+            return array(
+                'error'    => null === $locked ? esc_html__( 'The task could not be deleted. Try again.', 'mainwp' ) : esc_html__( 'This backup task is already being deleted. Check back later to see whether it finished.', 'mainwp' ),
+                'deleting' => null !== $locked,
+            );
+        }
+        try {
+            // MySQL frees the lock when it drops an idle connection, and WordPress
+            // would reconnect and keep purging. A slow Child prune can leave this
+            // connection idle past a short host wait_timeout, so keep it open.
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- session setting, no table involved.
+            $wpdb->query( $wpdb->prepare( 'SET SESSION wait_timeout = CAST(GREATEST(@@session.wait_timeout, %d) AS UNSIGNED)', DAY_IN_SECONDS ) );
+            // The deletion that held the lock may have just removed the task.
+            if ( empty( MainWP_DB_Backup::instance()->get_backup_task_by_id( (int) $task->id ) ) ) {
+                return array( 'notask' => true );
+            }
+            $option  = static::TASK_DELETION_OPTION . (int) $task->id;
+            $started = time();
+            update_option(
+                $option,
+                array(
+                    'status'  => 'running',
+                    'started' => $started,
+                ),
+                false
+            );
+            $result = static::purge_and_remove_task( $task, (bool) $delete_snapshots, (bool) $manual_override );
+            if ( isset( $result['error'] ) ) {
+                update_option(
+                    $option,
+                    array(
+                        'status'   => 'failed',
+                        'started'  => $started,
+                        'message'  => $result['error'],
+                        'finished' => time(),
+                    ),
+                    false
+                );
+            } else {
+                delete_option( $option );
+            }
+            return $result;
+        } finally {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- advisory lock, no table involved.
+            $wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+        }
+    }
+
+    /**
+     * Purge the task's snapshots when asked, then drop the task row.
+     *
+     * @param object $task             Authorized task row, not running.
+     * @param bool   $delete_snapshots Whether to purge the task's snapshots too.
+     * @param bool   $manual_override  Whether the confirmation exposed the remote minimum warning.
+     * @return array Response payload: result | error.
+     */
+    private static function purge_and_remove_task( $task, bool $delete_snapshots, bool $manual_override ): array {
         if ( ! $delete_snapshots ) {
             // The task's diagnostics leave with it; the snapshots-purged
             // event would claim a purge that did not happen.

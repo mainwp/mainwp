@@ -873,7 +873,19 @@ class MainWP_Backup_Cancel_Handler_Test extends MainWP_Abilities_Test_Case {
 	public function test_cancel_success_clears_progress_projection() {
 		wp_set_current_user( $this->factory()->user->create( array( 'role' => 'administrator' ) ) );
 		list( $site_id, $task ) = $this->make_in_flight_run();
-		MainWP_DB_Backup::instance()->update_backup_task_progress( (int) $task->id, $site_id, array( 'child_phase' => 'dumping_db' ) );
+		MainWP_DB_Backup::instance()->update_backup_task_progress(
+			(int) $task->id,
+			$site_id,
+			array(
+				'child_phase' => 'completed',
+				'fetchResult' => wp_json_encode(
+					array(
+						'full' => 'archive.zip',
+						'size' => 100,
+					)
+				),
+			)
+		);
 
 		$this->invoke_cancel( $site_id, array( 'result' => 'ok' ) );
 

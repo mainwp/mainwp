@@ -11,7 +11,7 @@ globalThis.mainwpBackupProgressSteps = function (list, phase, percent, status, b
     ].filter(function (step) {
         return !(backupType === 'files' && step[0] === 'dumping_db') && !(backupType === 'db' && step[0] === 'archiving_files');
     });
-    const completed = status === 'completed' || phase === 'completed';
+    const completed = status === 'completed';
     const failed = status === 'failed' || phase === 'failed';
     const cancelled = status === 'cancelled';
     const knownIndex = phases.findIndex(step => step[0] === phase);
@@ -645,7 +645,7 @@ managebackups_run_now = function (el) {
                 row.error.text(errorText);
             }
             managebackups_render_task_phase(site.id, site);
-            mainwpBackupProgressSteps(row.steps, site.phase || (site.status === 'queued' ? 'queued' : ''), site.percent, site.status, site.snapshot ? site.snapshot.type : el.attr('task_type'));
+            mainwpBackupProgressSteps(row.steps, site.progress_phase || site.phase || (site.status === 'queued' ? 'queued' : ''), site.percent, site.status, site.snapshot ? site.snapshot.type : el.attr('task_type'));
             row.icon.attr('class', (site.status === 'completed' ? 'green check' : site.status === 'failed' ? 'red times' : 'green circle notched loading') + ' icon');
             if (site.status === 'completed') {
                 let label = MainWP.I18n.t('Snapshot recorded') + ' (' + (site.snapshot ? site.snapshot.type : el.attr('task_type')) + ')';

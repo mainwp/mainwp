@@ -2832,8 +2832,9 @@ class MainWP_Backup_Snapshots_View { // phpcs:ignore Generic.Classes.OpeningBrac
                     }
                     var pct = ( data.percent !== null && data.percent !== undefined ) ? data.percent : null;
 
-                    if ( data.phase !== backupLastPhase ) {
-                        backupLastPhase = data.phase;
+                    var progressPhase = data.progress_phase || data.phase || data.status;
+                    if ( progressPhase !== backupLastPhase ) {
+                        backupLastPhase = progressPhase;
                         backupPhaseStartTime = Date.now();
                         backupPhaseStartPercent = ( pct !== null ) ? pct : 0;
                     }
@@ -2846,7 +2847,7 @@ class MainWP_Backup_Snapshots_View { // phpcs:ignore Generic.Classes.OpeningBrac
                         }
                     }
 
-                    backupProgressCache = { label: label, percent: pct, eta: eta, phase: data.phase || data.status, color: 'queued' === data.status ? 'yellow' : '' };
+                    backupProgressCache = { label: label, percent: pct, eta: eta, phase: progressPhase, color: 'queued' === data.status ? 'yellow' : '' };
                     renderBackupStatus();
                     scheduleBackupPoll( siteId, sinceTs, 5000 );
                 }, 'json' ).fail( function () {

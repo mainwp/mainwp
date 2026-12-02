@@ -89,7 +89,7 @@ class Test_Dashboard_Download_Signature_And_Order extends \WP_UnitTestCase {
         parent::setUpBeforeClass();
         $lines  = explode( "\n", file_get_contents( ( new \ReflectionClass( MainWP_System::class ) )->getFileName() ) );
         $source = "<?php\n";
-        foreach ( array( 'parse_init', 'refuse_download' ) as $name ) {
+        foreach ( array( 'parse_init', 'legacy_download_path_parts', 'authorize_site_archive_download', 'authorize_archive_download_user', 'refuse_download' ) as $name ) {
             $method  = new \ReflectionMethod( MainWP_System::class, $name );
             $source .= implode( "\n", array_slice( $lines, $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1 ) ) . "\n";
         }

@@ -1095,6 +1095,27 @@ class MainWP_Backup_File_Manager { // phpcs:ignore Generic.Classes.OpeningBraceS
     }
 
     /**
+     * Whether this process still holds the download lock it acquired.
+     *
+     * A lock left without a refresh for its TTL can be reclaimed by another
+     * process, which writes its own token; a holder checks this before it
+     * publishes or deletes anything under the lock.
+     *
+     * @param string $local_file Absolute path of the download target.
+     * @return bool
+     */
+    public static function owns_download_lock( string $local_file ): bool {
+        $lock_file = $local_file . '.downloading';
+        $owned     = static::$owned_download_locks[ $lock_file ] ?? '';
+        clearstatcache( true, $lock_file );
+        if ( '' === $owned || ! is_file( $lock_file ) ) {
+            return false;
+        }
+        $data = json_decode( (string) @file_get_contents( $lock_file ), true ); // phpcs:ignore WordPress.WP.AlternativeFunctions, WordPress.PHP.NoSilencedErrors -- local lock file; a reclaimer may replace it during the read.
+        return is_array( $data ) && isset( $data['token'] ) && hash_equals( $owned, (string) $data['token'] );
+    }
+
+    /**
      * Renew only our token, under the reclaim mutex so a stale observation
      * cannot replace the lock between the ownership check and the write.
      *

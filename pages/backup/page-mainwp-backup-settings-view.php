@@ -316,6 +316,26 @@ class MainWP_Backup_Settings_View { // phpcs:ignore Generic.Classes.OpeningBrace
         </div>
 
         <?php
+        $testRestoreDatabase      = ! empty( $countErrors ) ? (string) ( $submitted['mainwp_options_testRestoreDatabase'] ?? '' ) : MainWP_Backup_Settings::get_test_restore_database();
+        $testRestoreDatabaseError = isset( $countErrors['mainwp_options_testRestoreDatabase'] );
+        ?>
+        <div class="ui grid field settings-field-indicator-wrapper settings-field-indicator-backups mainwp-native-backup-field <?php echo $testRestoreDatabaseError ? 'error' : ''; ?>" <?php echo $hidden_elems ? 'style="display:none"' : ''; ?> default-indi-value="">
+            <label class="six wide column middle aligned" for="mainwp-backup-test-restore-database">
+            <?php
+            MainWP_Settings_Indicator::render_not_default_indicator( 'mainwp_testrestore_database', $testRestoreDatabase, true, '' );
+            esc_html_e( 'Test Restore database', 'mainwp' );
+            ?>
+            </label>
+            <div class="ten wide column">
+                <input type="text" class="settings-field-value-change-handler" name="mainwp_options_testRestoreDatabase" id="mainwp-backup-test-restore-database" value="<?php echo esc_attr( $testRestoreDatabase ); ?>" maxlength="64" autocomplete="off" spellcheck="false" aria-describedby="mainwp-backup-test-restore-database-help<?php echo $testRestoreDatabaseError ? ' mainwp-backup-test-restore-database-error' : ''; ?>" <?php echo $testRestoreDatabaseError ? 'aria-invalid="true"' : ''; ?>/>
+                <?php if ( $testRestoreDatabaseError ) : ?>
+                    <div class="ui pointing red basic label" id="mainwp-backup-test-restore-database-error" role="alert"><?php echo esc_html( $countErrors['mainwp_options_testRestoreDatabase'] ); ?></div>
+                <?php endif; ?>
+                <div style="margin-top: .5em;"><span class="ui small text" id="mainwp-backup-test-restore-database-help"><?php esc_html_e( 'Leave this empty unless your host only allows database names that start with your account prefix, as cPanel does. In that case, create an empty database in cPanel, add your Dashboard database user (DB_USER in wp-config.php) to it with All Privileges, and enter the full database name here, such as account_testrestore. Keep that database for Test Restore only: each run loads a backup into it and deletes those tables afterwards.', 'mainwp' ); ?></span></div>
+            </div>
+        </div>
+
+        <?php
         $encryptionEnabled = MainWP_Backup_Encryption::instance()->is_enabled_setting();
         if ( ! empty( $countErrors ) ) {
             $encryptionEnabled = ! empty( $submitted['mainwp_options_enableBackupEncryption'] );

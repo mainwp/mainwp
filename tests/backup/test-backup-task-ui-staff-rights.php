@@ -453,7 +453,8 @@ class MainWP_Backup_Task_UI_Staff_Rights_Test extends MainWP_Abilities_Test_Case
 			)
 		);
 		if ( 'cookie-nonce' === $state && in_array( $actor, array( 'S+', 'A', 'N' ), true ) ) {
-			$this->assertSame( array( 'warnings' => array() ), $result );
+			$this->assertSame( array( 'warnings', 'summary', 'snapshots' ), array_keys( $result ) );
+			$this->assertSame( array(), $result['warnings'] );
 		} elseif ( 'cookie-nonce' === $state && 'S-site' === $actor ) {
 			$this->assertSame( array( 'notask' => true ), $result );
 		} else {
@@ -525,7 +526,7 @@ class MainWP_Backup_Task_UI_Staff_Rights_Test extends MainWP_Abilities_Test_Case
 		}
 	}
 
-	/** The browser receives the warning without unrelated snapshot or destination metadata. */
+	/** The browser receives the warning and the deletion scope by name, without snapshot or destination ids. */
 	public function test_task_delete_preview_returns_only_minimum_warning(): void {
 		global $wpdb;
 		$this->update( $this->fixture['tab'], array( 'delete_cloud_copies' => 1 ) );
@@ -570,7 +571,9 @@ class MainWP_Backup_Task_UI_Staff_Rights_Test extends MainWP_Abilities_Test_Case
 					)
 				)
 			);
-			$this->assertSame( array( 'warnings' ), array_keys( $result ) );
+			$this->assertSame( array( 'warnings', 'summary', 'snapshots' ), array_keys( $result ) );
+			$this->assertSame( array( 'site', 'type', 'created', 'cloud' ), array_keys( $result['snapshots'][0] ) );
+			$this->assertSame( 'Private destination name', $result['snapshots'][0]['cloud'] );
 			$this->assertCount( 1, $result['warnings'] );
 			$this->assertStringContainsString( 'minimum retention period', $result['warnings'][0] );
 			$kept = $this->observe(
@@ -583,7 +586,14 @@ class MainWP_Backup_Task_UI_Staff_Rights_Test extends MainWP_Abilities_Test_Case
 					)
 				)
 			);
-			$this->assertSame( array( 'warnings' => array() ), $kept );
+			$this->assertSame(
+				array(
+					'warnings'  => array(),
+					'summary'   => array( 'The snapshots are kept.' ),
+					'snapshots' => array(),
+				),
+				$kept
+			);
 		} finally {
 			$wpdb->delete( $table, array( 'id' => $job ) );
 			$store->delete_destination( $dest );

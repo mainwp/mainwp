@@ -89,7 +89,7 @@ class MainWP_Backup_Read_Model { // phpcs:ignore Generic.Classes.OpeningBraceSam
             if ( ! $owns_run || $queued || ( $progress && (int) $progress->dtsFetched < max( $cutoff, (int) $task->last_run ) ) ) {
                 $progress = null;
             }
-            $detail   = MainWP_Post_Backup_Handler::build_task_progress_response( $progress );
+            $detail   = MainWP_Post_Backup_Handler::build_task_progress_response( $progress, $open );
             $snapshot = $saved ? ( $saved['snapshots'][ $site_id ] ?? null ) : MainWP_Backup_Snapshots::instance()->get_latest_complete( $site_id, (int) $task->id );
             if ( ! $owns_run || $queued || ( $snapshot && (int) $snapshot->created < $cutoff ) ) {
                 $snapshot = null;
@@ -99,7 +99,12 @@ class MainWP_Backup_Read_Model { // phpcs:ignore Generic.Classes.OpeningBraceSam
             $upload_progress = array();
             if ( $snapshot ) {
                 ++$complete;
-                $status  = 'completed';
+                $status = 'completed';
+                if ( isset( $detail['dashboard_transfer'] ) ) {
+                    $detail['label']          = MainWP_Backup_Task_Phase::label( MainWP_Backup_Task_Phase::COMPLETED );
+                    $detail['percent']        = 100;
+                    $detail['progress_phase'] = 'completed';
+                }
                 $uploads = array(
                     'total'    => 0,
                     'complete' => 0,
@@ -120,6 +125,11 @@ class MainWP_Backup_Read_Model { // phpcs:ignore Generic.Classes.OpeningBraceSam
                 }
             } elseif ( ( ! $open && ! $queued ) || 'failed' === ( $detail['status'] ?? '' ) ) {
                 $status = 'failed';
+                if ( isset( $detail['dashboard_transfer'] ) ) {
+                    $detail['progress_phase'] = 'failed';
+                    $detail['label']          = MainWP_Backup_Task_Phase::label( MainWP_Backup_Task_Phase::FAILED );
+                    $detail['percent']        = null;
+                }
             }
             $sites[] = array(
                 'id'              => (int) $site_id,
@@ -140,6 +150,9 @@ class MainWP_Backup_Read_Model { // phpcs:ignore Generic.Classes.OpeningBraceSam
                 'uploads'         => $uploads,
                 'upload_progress' => $upload_progress,
             );
+            if ( isset( $detail['progress_phase'] ) ) {
+                $sites[ count( $sites ) - 1 ]['progress_phase'] = $detail['progress_phase'];
+            }
         }
         $status = 'failed';
         if ( $open ) {
@@ -234,8 +247,11 @@ class MainWP_Backup_Read_Model { // phpcs:ignore Generic.Classes.OpeningBraceSam
             // Reuse the shared progress shape (label, percent, counters, bytes)
             // and pin the status to running: snapshot freshness, checked below,
             // is the authoritative completion gate, not the child phase.
-            $progress           = MainWP_DB_Backup::instance()->get_backup_task_progress( (int) $task->id, $site_id );
-            $response           = MainWP_Post_Backup_Handler::build_task_progress_response( $progress );
+            $progress = MainWP_DB_Backup::instance()->get_backup_task_progress( (int) $task->id, $site_id );
+            if ( $progress && (int) $progress->dtsFetched < (int) $task->last_run ) {
+                $progress = null;
+            }
+            $response           = MainWP_Post_Backup_Handler::build_task_progress_response( $progress, true );
             $response['status'] = 'running';
             return ( $response );
         }
@@ -937,13 +953,21 @@ class MainWP_Backup_Read_Model { // phpcs:ignore Generic.Classes.OpeningBraceSam
             if ( ! $row ) {
                 continue;
             }
-            $detail      = MainWP_Post_Backup_Handler::build_task_progress_response( $row );
+            $detail   = MainWP_Post_Backup_Handler::build_task_progress_response( (int) $row->dtsFetched >= (int) $scheduled_task->last_run ? $row : null, true );
+            $snapshot = MainWP_Backup_Snapshots::instance()->get_latest_complete( $site_id, (int) $scheduled_task->id );
+            if ( $snapshot && (int) $snapshot->created >= (int) $scheduled_task->last_run ) {
+                $detail['progress_phase'] = 'completed';
+                $detail['percent']        = 100;
+            }
             $scheduled[] = array(
                 'task_id'   => (int) $scheduled_task->id,
                 'task_name' => html_entity_decode( (string) $scheduled_task->name, ENT_QUOTES ),
                 'phase'     => self::known_phase( (string) ( $detail['phase'] ?? '' ) ),
                 'percent'   => $detail['percent'] ?? null,
             );
+            if ( isset( $detail['progress_phase'] ) ) {
+                $scheduled[ count( $scheduled ) - 1 ]['progress_phase'] = $detail['progress_phase'];
+            }
         }
         return array(
             'site_id'        => $site_id,

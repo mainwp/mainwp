@@ -45,10 +45,11 @@ class MainWP_Backup_Private_Download_Test extends MainWP_Abilities_Test_Case {
 	/**
 	 * Replace only the exit-producing streamer, retaining endpoint validation.
 	 *
-	 * @param array $query Request parameters.
+	 * @param array    $query  Request parameters.
+	 * @param int|null $status Captured refusal status.
 	 * @return string|null Served bytes, or null when nothing was served.
 	 */
-	private function request_download( array $query ): ?string {
+	private function request_download( array $query, ?int &$status = null ): ?string {
 		$streamer = new class() extends MainWP_System_Handler {
 			/**
 			 * Bytes selected by the endpoint.
@@ -72,9 +73,11 @@ class MainWP_Backup_Private_Download_Test extends MainWP_Abilities_Test_Case {
 		$original = $property->getValue();
 		$get      = $_GET;
 		$request  = $_REQUEST;
-		// A failed signature ends in a 403 and exit(); stop at the status header instead.
-		$refuse = static function ( $header, $code ) {
+		$status   = null;
+		// Stop at the status header before the refusal exits PHPUnit.
+		$refuse = static function ( $header, $code ) use ( &$status ) {
 			if ( 403 === $code ) {
+				$status = $code;
 				throw new \RuntimeException( 'download refused' );
 			}
 			return $header;
@@ -153,7 +156,6 @@ class MainWP_Backup_Private_Download_Test extends MainWP_Abilities_Test_Case {
 				'mwpdl' => '0/' . $site_id . '/legacy.zip',
 				'sig'   => MainWP_System_Utility::get_download_sig( $file ),
 			);
-			wp_set_current_user( 0 );
 			$this->assertSame( 'legacy archive bytes', $this->request_download( $query ) );
 			$this->assertSame( 'legacy archive bytes', $this->request_download( array_merge( $query, array( 'root' => 'unknown' ) ) ) );
 		} finally {
@@ -161,6 +163,185 @@ class MainWP_Backup_Private_Download_Test extends MainWP_Abilities_Test_Case {
 		}
 	}
 
+	/**
+	 * A signed site link still requires a Dashboard session and current site access.
+	 */
+	public function test_legacy_mwpdl_download_gate_matrix() {
+		$this->skip_when_capabilities_bypassed();
+		$admin   = get_current_user_id();
+		$site_id = $this->create_test_site();
+		$rows    = array(
+			// Current user, denied right, multi-user mode, cron request.
+			'anonymous'               => array( 0, '', false, false ),
+			'site right denied'       => array( $admin, 'site', false, false ),
+			'download backups denied' => array( $admin, 'download_backups', false, false ),
+			'execute backups denied'  => array( $admin, 'execute_backups', false, false ),
+			'cron'                    => array( $admin, '', false, true ),
+			'different owner'         => array( self::factory()->user->create( array( 'role' => 'administrator' ) ), '', true, false ),
+			'subscriber'              => array( self::factory()->user->create( array( 'role' => 'subscriber' ) ), '', false, false ),
+			'editor'                  => array( self::factory()->user->create( array( 'role' => 'editor' ) ), '', false, false ),
+		);
+		$file    = MainWP_System_Utility::get_mainwp_specific_dir( $site_id ) . 'legacy.zip';
+		file_put_contents( $file, 'legacy archive bytes' );
+		try {
+			$query = array(
+				'mwpdl' => '0/' . $site_id . '/legacy.zip',
+				'sig'   => MainWP_System_Utility::get_download_sig( $file ),
+			);
+			$this->assertSame( 'legacy archive bytes', $this->request_download( $query ) );
+			foreach ( $rows as $label => list( $user, $denied, $multi, $cron ) ) {
+				wp_set_current_user( $user );
+				$rights = static function ( $allowed, $type, $cap ) use ( $denied ) {
+					if ( ( 'site' === $type && 'site' === $denied ) || ( 'dashboard' === $type && $cap === $denied ) ) {
+						return false;
+					}
+					return $allowed;
+				};
+				$mode   = static function () use ( $multi ) {
+					return ! $multi;
+				};
+				add_filter( 'mainwp_currentusercan', $rights, 10, 3 );
+				add_filter( 'mainwp_is_single_user', $mode );
+				if ( $cron ) {
+					add_filter( 'wp_doing_cron', '__return_true' );
+				}
+				try {
+					$status = null;
+					$this->assertNull( $this->request_download( $query, $status ), $label );
+					$this->assertSame( 403, $status, $label );
+				} finally {
+					remove_filter( 'mainwp_currentusercan', $rights, 10 );
+					remove_filter( 'mainwp_is_single_user', $mode );
+					remove_filter( 'wp_doing_cron', '__return_true' );
+				}
+			}
+		} finally {
+			wp_set_current_user( $admin );
+			unlink( $file );
+		}
+	}
+
+	/**
+	 * Signed numeric paths must identify a canonical positive site ID.
+	 */
+	public function test_legacy_mwpdl_rejects_invalid_numeric_site_ids() {
+		$site_id = $this->create_test_site();
+		foreach ( array( '0', '0' . $site_id, PHP_INT_MAX . '0' ) as $segment ) {
+			$name = 'legacy-' . wp_generate_uuid4() . '.zip';
+			$file = MainWP_System_Utility::get_mainwp_specific_dir( $segment ) . $name;
+			file_put_contents( $file, 'legacy archive bytes' );
+			try {
+				$query = array(
+					'mwpdl' => '0/' . $segment . '/' . $name,
+					'sig'   => MainWP_System_Utility::get_download_sig( $file ),
+				);
+				$this->assertTrue( MainWP_System_Utility::valid_download_sig( $file, $query['sig'] ) );
+				$status = null;
+				$this->assertNull( $this->request_download( $query, $status ), $segment );
+				$this->assertSame( 403, $status, $segment );
+			} finally {
+				unlink( $file );
+			}
+		}
+	}
+
+	/**
+	 * Respelled site paths still reach the site check, whatever the signature binds.
+	 */
+	public function test_legacy_mwpdl_respelled_site_paths_are_gated() {
+		$site_id = $this->create_test_site();
+		$file    = MainWP_System_Utility::get_mainwp_specific_dir( $site_id ) . 'legacy.zip';
+		file_put_contents( $file, 'legacy archive bytes' );
+		// A link issued before the signature upgrade is valid for any spelling of its path.
+		update_option( 'mainwp_download_sig_upgrade_timestamp', time() );
+		set_site_transient( 'mainwp_fdl_' . wp_hash( 'respell-key' ), 'respell-hash', HOUR_IN_SECONDS );
+		$sig = rawurlencode(
+			wp_json_encode(
+				array(
+					'sig'       => md5( (string) filesize( $file ) ),
+					'key_value' => 'respell-key',
+					'hash_key'  => 'respell-hash',
+				)
+			)
+		);
+		wp_set_current_user( 0 );
+		try {
+			foreach ( array( '0/./' . $site_id . '/legacy.zip', '0//' . $site_id . '/legacy.zip', './0/' . $site_id . '/legacy.zip' ) as $path ) {
+				$this->assertTrue( MainWP_System_Utility::valid_download_sig( $file, $sig ), 'Precondition: the legacy signature is valid.' );
+				$query  = array(
+					'mwpdl' => $path,
+					'sig'   => $sig,
+				);
+				$status = null;
+				$this->assertNull( $this->request_download( $query, $status ), $path );
+				$this->assertSame( 403, $status, $path );
+			}
+		} finally {
+			delete_site_transient( 'mainwp_fdl_' . wp_hash( 'respell-key' ) );
+			delete_option( 'mainwp_download_sig_upgrade_timestamp' );
+			unlink( $file );
+		}
+	}
+
+	/** Directory classification uses Windows-equivalent names even when tests run on Linux. */
+	public function test_download_directory_classification_is_consistent_across_platforms() {
+		$parts = new \ReflectionMethod( MainWP_System::class, 'legacy_download_path_parts' );
+		$this->assertSame(
+			array( 'archive', 'collection', 'file.zip' ),
+			$parts->invoke( null, './Archive. /Collection./file.zip' )
+		);
+		$this->assertSame(
+			array( 'bulk', 'package.zip' ),
+			$parts->invoke( null, 'bulk/package.zip' )
+		);
+	}
+
+	/**
+	 * Site access does not override signature validation or expiry.
+	 */
+	public function test_legacy_mwpdl_rejects_bad_and_expired_signatures() {
+		$site_id = $this->create_test_site();
+		$file    = MainWP_System_Utility::get_mainwp_specific_dir( $site_id ) . 'legacy.zip';
+		file_put_contents( $file, 'legacy archive bytes' );
+		try {
+			$signature            = json_decode( rawurldecode( MainWP_System_Utility::get_download_sig( $file ) ), true );
+			$signature['expires'] = time() - 1;
+			$mac                  = new \ReflectionMethod( MainWP_System_Utility::class, 'download_signature_mac' );
+			$signature['mac']     = $mac->invoke( null, $signature, MainWP_System_Utility::get_or_create_filename_secret() );
+			foreach ( array( 'invalid', rawurlencode( wp_json_encode( $signature ) ) ) as $sig ) {
+				$query  = array(
+					'mwpdl' => '0/' . $site_id . '/legacy.zip',
+					'sig'   => $sig,
+				);
+				$status = null;
+				$this->assertNull( $this->request_download( $query, $status ) );
+				$this->assertSame( 403, $status );
+			}
+		} finally {
+			unlink( $file );
+		}
+	}
+
+	/**
+	 * Favorites and bulk packages can still be fetched without a Dashboard session.
+	 */
+	public function test_legacy_mwpdl_nonsite_downloads_allow_anonymous_requests() {
+		wp_set_current_user( 0 );
+		foreach ( array( 'favorites', 'bulk' ) as $directory ) {
+			$name = 'package-' . wp_generate_uuid4() . '.zip';
+			$file = MainWP_System_Utility::get_mainwp_specific_dir( $directory ) . $name;
+			file_put_contents( $file, 'package bytes' );
+			try {
+				$query = array(
+					'mwpdl' => '0/' . $directory . '/' . $name,
+					'sig'   => MainWP_System_Utility::get_download_sig( $file ),
+				);
+				$this->assertSame( 'package bytes', $this->request_download( $query ), $directory );
+			} finally {
+				unlink( $file );
+			}
+		}
+	}
 
 	/**
 	 * Literal authorization outcomes exercise the real endpoint and its ordering.

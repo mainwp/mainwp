@@ -249,52 +249,65 @@ class MainWP_Site_Open { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Co
         $id      = intval( $_GET['websiteid'] );
         $website = MainWP_DB::instance()->get_website_by_id( $id );
 
-        if ( ! MainWP_System_Utility::can_edit_website( $website ) ) {
-            exit();
-        }
-
         $file = '';
         if ( isset( $_GET['f'] ) ) {
-            $file = base64_decode( esc_html( wp_unslash( $_GET['f'] ) ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions -- base64_encode used for http encoding compatible.
+            $file = is_string( $_GET['f'] ) ? base64_decode( wp_unslash( $_GET['f'] ), true ) : ''; // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions -- base64_encode used for http encoding compatible.
         }
 
-        $site = isset( $_GET['size'] ) ? esc_html( wp_unslash( $_GET['size'] ) ) : '';
+        $size = isset( $_GET['size'] ) && is_numeric( $_GET['size'] ) ? absint( $_GET['size'] ) : 0;
         // phpcs:enable
 
-        static::open_site_restore( $website, $file, $site );
+        static::open_site_restore( $website, $file, $size );
     }
 
     /**
-     * This opens the site restore.
+     * Help an authorized user restore a legacy archive through the Child upload screen.
      *
-     * @param mixed $website Website ID.
-     * @param mixed $file Restore File.
-     * @param mixed $size Post data size.
-     *
-     * @uses \MainWP\Dashboard\MainWP_Connect::get_get_data_authed()
+     * @param object $website Child site.
+     * @param string $file    Dashboard download link supplied by the archive list.
+     * @param int    $size    Archive size in bytes, when available.
      */
     public static function open_site_restore( $website, $file, $size ) {
+        if ( empty( $website->id ) || ! is_user_logged_in() || ! MainWP_System_Utility::is_admin()
+            || ! MainWP_System_Utility::can_edit_website( $website ) || ! \mainwp_current_user_can( 'site', (int) $website->id )
+            || ! \mainwp_current_user_can( 'dashboard', 'execute_backups' ) || ! \mainwp_current_user_can( 'dashboard', 'download_backups' ) ) {
+            \mainwp_do_not_have_permissions( esc_html__( 'download backups', 'mainwp' ) );
+            return;
+        }
+
+        // Rebuild only the local archive link for this site. The browser supplies the Dashboard session on download.
+        $query = wp_parse_url( (string) $file, PHP_URL_QUERY );
+        $args  = array();
+        wp_parse_str( is_string( $query ) ? $query : '', $args );
+        $private = 'private' === ( $args['root'] ?? '' );
+        $path    = $args['mwpdl'] ?? '';
+        $sig     = $args['sig'] ?? '';
+        $parts   = is_string( $path ) ? explode( '/', wp_normalize_path( rawurldecode( $path ) ) ) : array();
+        if ( 3 !== count( $parts ) || ( $private ? 'sites' : '0' ) !== $parts[0] || (string) $website->id !== $parts[1]
+            || ! MainWP_Backup_File_Manager::is_archive( $parts[2] ) || ! is_string( $sig ) || '' === $sig ) {
+            echo '<div class="ui warning message">' . esc_html__( 'Select a full backup from the site’s Backups panel to restore it.', 'mainwp' ) . '</div>';
+            return;
+        }
+
+        $download = admin_url( '?sig=' . rawurlencode( $sig ) . ( $private ? '&root=private' : '' ) . '&mwpdl=' . rawurlencode( $path ) );
         ?>
-        <div class="ui segment" style="padding: 25rem">
-            <div class="ui active dimmer">
-                <div class="ui massive double text loader"><?php esc_html_e( 'Redirecting...', 'mainwp' ); ?></div>
-            </div>
-            <?php
-
-            $url  = MainWP_Site_Url_Corrector::browser_target_url( $website );
-            $url .= ( '/' !== substr( $url, - 1 ) ? '/' : '' );
-
-            $postdata         = MainWP_Connect::get_get_data_authed( $website, $file, 'f', true, array( 'verify_signature' => true ) );
-            $postdata['size'] = $size;
-            ?>
-            <form method="POST" action="<?php echo esc_url( $url ); ?>" id="redirectForm">
-                <?php MainWP_UI::generate_wp_nonce( 'mainwp-admin-nonce' ); ?>
+        <div class="ui segment">
+            <h2><?php esc_html_e( 'Restore a full backup', 'mainwp' ); ?></h2>
+            <p><?php esc_html_e( 'Download the archive to your computer. On the child site, open MainWP Child’s Backup Restore or Restore / Clone tab and choose Upload a Backup.', 'mainwp' ); ?></p>
+            <p><?php esc_html_e( 'For an archive above the upload limit, transfer it to the child server and choose Restore From Server.', 'mainwp' ); ?></p>
+            <a class="ui button" href="<?php echo esc_url( $download ); ?>" download>
                 <?php
-                foreach ( $postdata as $name => $value ) {
-                    echo '<input type="hidden" name="' . esc_attr( $name ) . '" value="' . esc_attr( $value ) . '" />';
-                }
+                /* translators: %s: full backup archive filename. */
+                printf( esc_html__( 'Download %s', 'mainwp' ), esc_html( $parts[2] ) );
                 ?>
-            </form>
+            </a>
+            <?php if ( $size > 0 ) : ?>
+                <span><?php echo esc_html( size_format( (int) $size ) ); ?></span>
+            <?php endif; ?>
+            <?php if ( \mainwp_current_user_can( 'dashboard', 'access_wpadmin_on_child_sites' ) ) : ?>
+                <?php $location = base64_encode( 'options-general.php?page=mainwp_child_tab&tab=restore-clone' ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions -- SiteOpen location encoding. ?>
+                <a class="ui button" href="<?php echo esc_url( self::get_open_site_url( $website->id, rawurlencode( $location ), false ) ); ?>" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Open Child restore', 'mainwp' ); ?></a>
+            <?php endif; ?>
         </div>
         <?php
     }

@@ -417,11 +417,12 @@ class MainWP_System_Utility { // phpcs:ignore Generic.Classes.OpeningBraceSameLi
     /**
      * Method get_download_sig()
      *
-     * @param string $fullFile File Name.
+     * @param string     $fullFile File Name.
+     * @param array|null $lock     Archive size and mtime at link issuance.
      *
      * @return string Sig Download URL.
      */
-    public static function get_download_sig( $fullFile ) {
+    public static function get_download_sig( $fullFile, ?array $lock = null ) {
         static::get_download_sig_upgrade_timestamp();
         $identity = static::get_download_file_identity( $fullFile );
         if ( false === $identity ) {
@@ -433,13 +434,19 @@ class MainWP_System_Utility { // phpcs:ignore Generic.Classes.OpeningBraceSameLi
             return '';
         }
 
-        $value        = array(
-            'version' => 1,
+        $value = array(
+            'version' => null === $lock ? 1 : 2,
             'root'    => $identity['root'],
             'path'    => $identity['path'],
-            'expires' => time() + 3 * HOUR_IN_SECONDS,
+            // A multi-GB archive on a slow connection can outlast 3 hours. Locked links also need a logged-in session with
+            // site rights on every request; unlocked links work as bearer URLs, so they keep the short lifetime.
+            'expires' => time() + ( null === $lock ? 3 * HOUR_IN_SECONDS : DAY_IN_SECONDS ),
         );
-        $value['mac'] = hash_hmac( 'sha256', wp_json_encode( array( $value['version'], $value['root'], $value['path'], $value['expires'] ) ), $secret );
+        if ( null !== $lock ) {
+            $value['size']  = $lock['size'];
+            $value['mtime'] = $lock['mtime'];
+        }
+        $value['mac'] = static::download_signature_mac( $value, $secret );
 
         return rawurlencode( wp_json_encode( $value ) );
     }
@@ -466,10 +473,13 @@ class MainWP_System_Utility { // phpcs:ignore Generic.Classes.OpeningBraceSameLi
         }
 
         if ( array_key_exists( 'version', $value ) ) {
-            if ( 1 !== $value['version'] || ! isset( $value['root'], $value['path'], $value['expires'], $value['mac'] ) ||
+            if ( ! in_array( $value['version'], array( 1, 2 ), true ) || ! isset( $value['root'], $value['path'], $value['expires'], $value['mac'] ) ||
                 ! is_string( $value['root'] ) || ! is_string( $value['path'] ) || ! is_int( $value['expires'] ) ||
                 ! is_string( $value['mac'] ) || ! preg_match( '/^[a-f0-9]{64}$/', $value['mac'] ) ||
                 $value['expires'] <= time() || $identity['root'] !== $value['root'] || $identity['path'] !== $value['path'] ) {
+                return false;
+            }
+            if ( 2 === $value['version'] && ( ! is_int( $value['size'] ?? null ) || ! is_int( $value['mtime'] ?? null ) ) ) {
                 return false;
             }
 
@@ -477,8 +487,7 @@ class MainWP_System_Utility { // phpcs:ignore Generic.Classes.OpeningBraceSameLi
             if ( ! is_string( $secret ) || ! preg_match( '/^[a-f0-9]{64}$/', $secret ) ) {
                 return false;
             }
-            $mac = hash_hmac( 'sha256', wp_json_encode( array( $value['version'], $value['root'], $value['path'], $value['expires'] ) ), $secret );
-            return hash_equals( $mac, $value['mac'] );
+            return hash_equals( static::download_signature_mac( $value, $secret ), $value['mac'] );
         }
 
         // Legacy links retain their transient expiry, but cannot outlive the upgrade drain.
@@ -491,6 +500,22 @@ class MainWP_System_Utility { // phpcs:ignore Generic.Classes.OpeningBraceSameLi
 
         $secure_key = get_site_transient( 'mainwp_fdl_' . wp_hash( $value['key_value'] ) );
         return is_string( $secure_key ) && '' !== $secure_key && hash_equals( $secure_key, $value['hash_key'] );
+    }
+
+    /**
+     * Preserve the original signed fields and order for links already issued.
+     *
+     * @param array  $value  Signature fields.
+     * @param string $secret Filename secret.
+     * @return string Calculated MAC.
+     */
+    private static function download_signature_mac( array $value, string $secret ): string {
+        $fields = array( $value['version'], $value['root'], $value['path'], $value['expires'] );
+        if ( 2 === $value['version'] ) {
+            $fields[] = $value['size'];
+            $fields[] = $value['mtime'];
+        }
+        return hash_hmac( 'sha256', wp_json_encode( $fields ), $secret );
     }
 
     /**

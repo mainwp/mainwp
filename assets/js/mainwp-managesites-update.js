@@ -526,6 +526,7 @@ let managesites_backupnow_download_file = function (siteInfo, type, url, file, s
         site_id: pSiteId,
         type: type,
         url: url,
+        size: size,
         local: file
     });
     managesitesBackupDownloadRunning = true;

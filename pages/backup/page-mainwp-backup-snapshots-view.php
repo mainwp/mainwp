@@ -1130,7 +1130,13 @@ class MainWP_Backup_Snapshots_View { // phpcs:ignore Generic.Classes.OpeningBrac
                 button.addClass( 'loading' );
                 $.post( ajaxurl, { action: 'mainwp_backup_snapshot_download_url', security: nonces.download, snapshot_id: button.data( 'snapshot' ) }, function ( response ) {
                     if ( response && response.url ) {
-                        window.location.assign( response.url );
+                        if ( window.mainwpDownload && window.mainwpDownload.startSnapshot ) {
+                            window.mainwpDownload.startSnapshot( response.url ).catch( function () {
+                                window.alert( downloadLabels.failed );
+                            } );
+                        } else {
+                            window.location.assign( response.url );
+                        }
                     } else {
                         window.alert( response && response.error ? response.error : downloadLabels.failed );
                     }
@@ -2826,8 +2832,9 @@ class MainWP_Backup_Snapshots_View { // phpcs:ignore Generic.Classes.OpeningBrac
                     }
                     var pct = ( data.percent !== null && data.percent !== undefined ) ? data.percent : null;
 
-                    if ( data.phase !== backupLastPhase ) {
-                        backupLastPhase = data.phase;
+                    var progressPhase = data.progress_phase || data.phase || data.status;
+                    if ( progressPhase !== backupLastPhase ) {
+                        backupLastPhase = progressPhase;
                         backupPhaseStartTime = Date.now();
                         backupPhaseStartPercent = ( pct !== null ) ? pct : 0;
                     }
@@ -2840,7 +2847,7 @@ class MainWP_Backup_Snapshots_View { // phpcs:ignore Generic.Classes.OpeningBrac
                         }
                     }
 
-                    backupProgressCache = { label: label, percent: pct, eta: eta, phase: data.phase || data.status, color: 'queued' === data.status ? 'yellow' : '' };
+                    backupProgressCache = { label: label, percent: pct, eta: eta, phase: progressPhase, color: 'queued' === data.status ? 'yellow' : '' };
                     renderBackupStatus();
                     scheduleBackupPoll( siteId, sinceTs, 5000 );
                 }, 'json' ).fail( function () {

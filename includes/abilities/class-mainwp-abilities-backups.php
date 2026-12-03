@@ -505,31 +505,36 @@ class MainWP_Abilities_Backups {
                         'additionalProperties' => false,
                         'required'             => array( 'site_id', 'name', 'url', 'status', 'phase', 'percent', 'error', 'snapshot', 'uploads' ),
                         'properties'           => array(
-                            'site_id'  => array(
+                            'site_id'        => array(
                                 'type' => 'integer',
                             ),
-                            'name'     => array(
+                            'name'           => array(
                                 'type' => 'string',
                             ),
-                            'url'      => array(
+                            'url'            => array(
                                 'type' => 'string',
                             ),
-                            'status'   => array(
+                            'status'         => array(
                                 'type' => 'string',
                                 'enum' => array( 'pending', 'running', 'completed', 'failed' ),
                             ),
-                            'phase'    => array(
+                            'phase'          => array(
                                 'type'        => array( 'string', 'null' ),
                                 'enum'        => array( 'queued', 'dumping_db', 'archiving_files', 'uploading', 'submitting', 'completed', 'failed', 'unknown', null ),
-                                'description' => 'The site\'s backup phase; unknown for a phase a newer MainWP Child reports.',
+                                'description' => 'Child phase; use progress_phase when present for Dashboard transfer progress.',
                             ),
-                            'percent'  => array(
+                            'progress_phase' => array(
+                                'type'        => 'string',
+                                'enum'        => array( 'uploading', 'submitting', 'completed', 'failed' ),
+                                'description' => 'Dashboard stage: uploading means copying to Dashboard; submitting means finalizing. Completed requires a saved snapshot.',
+                            ),
+                            'percent'        => array(
                                 'type'    => array( 'integer', 'null' ),
                                 'minimum' => 0,
                                 'maximum' => 100,
                             ),
-                            'error'    => self::safe_error_or_null_schema(),
-                            'snapshot' => array(
+                            'error'          => self::safe_error_or_null_schema(),
+                            'snapshot'       => array(
                                 'type'                 => array( 'object', 'null' ),
                                 'additionalProperties' => false,
                                 'required'             => array( 'id', 'type', 'parent_id', 'created_at' ),
@@ -545,7 +550,7 @@ class MainWP_Abilities_Backups {
                                     'created_at' => self::ts_schema(),
                                 ),
                             ),
-                            'uploads'  => array(
+                            'uploads'        => array(
                                 'description'          => 'Upload counts: pending includes active uploads and retryable failures; failed counts only permanent failures.',
                                 'type'                 => array( 'object', 'null' ),
                                 'additionalProperties' => false,
@@ -654,44 +659,78 @@ class MainWP_Abilities_Backups {
                     'additionalProperties' => false,
                     'required'             => array( 'status', 'phase', 'label', 'percent', 'files_processed', 'files_total', 'bytes_done', 'bytes_expected', 'snapshot_id', 'error', 'notice' ),
                     'properties'           => array(
-                        'status'          => array(
+                        'status'               => array(
                             'type'        => 'string',
                             'enum'        => array( 'idle', 'not_started', 'running', 'completed', 'failed' ),
                             'description' => 'not_started: no run has opened for the since handle you passed. Nothing retries it; call run-site-backup-v1 again.',
                         ),
-                        'phase'           => array(
-                            'type' => array( 'string', 'null' ),
-                            'enum' => array( 'queued', 'dumping_db', 'archiving_files', 'uploading', 'submitting', 'completed', 'failed', 'unknown', null ),
+                        'phase'                => array(
+                            'type'        => array( 'string', 'null' ),
+                            'enum'        => array( 'queued', 'dumping_db', 'archiving_files', 'uploading', 'submitting', 'completed', 'failed', 'unknown', null ),
+                            'description' => 'Child phase. Child completion does not establish Dashboard completion.',
                         ),
-                        'label'           => array(
+                        'progress_phase'       => array(
+                            'type'        => 'string',
+                            'enum'        => array( 'uploading', 'submitting', 'completed', 'failed' ),
+                            'description' => 'Dashboard stage: uploading means copying to Dashboard; submitting means finalizing. Percent follows this stage when present.',
+                        ),
+                        'label'                => array(
                             'type'        => 'string',
                             'maxLength'   => 200,
-                            'description' => 'Fixed Dashboard label for the phase.',
+                            'description' => 'Dashboard label for the current work, including copying after Child completion.',
                         ),
-                        'percent'         => array(
+                        'percent'              => array(
                             'type'    => array( 'integer', 'null' ),
                             'minimum' => 0,
                             'maximum' => 100,
                         ),
-                        'files_processed' => array(
+                        'files_processed'      => array(
                             'type'    => array( 'integer', 'null' ),
                             'minimum' => 0,
                         ),
-                        'files_total'     => array(
+                        'files_total'          => array(
                             'type'    => array( 'integer', 'null' ),
                             'minimum' => 0,
                         ),
-                        'bytes_done'      => array(
-                            'type'    => array( 'integer', 'null' ),
-                            'minimum' => 0,
+                        'bytes_done'           => array(
+                            'type'        => array( 'integer', 'null' ),
+                            'minimum'     => 0,
+                            'description' => 'Legacy Child byte counter; not bytes copied to Dashboard.',
                         ),
-                        'bytes_expected'  => array(
-                            'type'    => array( 'integer', 'null' ),
-                            'minimum' => 0,
+                        'bytes_expected'       => array(
+                            'type'        => array( 'integer', 'null' ),
+                            'minimum'     => 0,
+                            'description' => 'Legacy Child byte total; not the Dashboard copy total.',
                         ),
-                        'snapshot_id'     => self::id_or_null_schema(),
-                        'error'           => self::safe_error_or_null_schema(),
-                        'notice'          => self::safe_error_or_null_schema(),
+                        'child_bytes_done'     => array(
+                            'type'        => 'integer',
+                            'minimum'     => 0,
+                            'description' => 'Explicit Child counter, equal to legacy bytes_done.',
+                        ),
+                        'child_bytes_expected' => array(
+                            'type'        => 'integer',
+                            'minimum'     => 0,
+                            'description' => 'Explicit Child total, equal to legacy bytes_expected.',
+                        ),
+                        'dashboard_transfer'   => array(
+                            'type'                 => 'object',
+                            'description'          => 'Actual local file bytes for this run. bytes_expected is zero when the transfer total is unknown.',
+                            'additionalProperties' => false,
+                            'required'             => array( 'bytes_done', 'bytes_expected' ),
+                            'properties'           => array(
+                                'bytes_done'     => array(
+                                    'type'    => 'integer',
+                                    'minimum' => 0,
+                                ),
+                                'bytes_expected' => array(
+                                    'type'    => 'integer',
+                                    'minimum' => 0,
+                                ),
+                            ),
+                        ),
+                        'snapshot_id'          => self::id_or_null_schema(),
+                        'error'                => self::safe_error_or_null_schema(),
+                        'notice'               => self::safe_error_or_null_schema(),
                     ),
                 ),
                 'scheduled_runs' => array(
@@ -701,17 +740,23 @@ class MainWP_Abilities_Backups {
                         'additionalProperties' => false,
                         'required'             => array( 'task_id', 'task_name', 'phase', 'percent' ),
                         'properties'           => array(
-                            'task_id'   => array(
+                            'task_id'        => array(
                                 'type' => 'integer',
                             ),
-                            'task_name' => array(
+                            'task_name'      => array(
                                 'type' => 'string',
                             ),
-                            'phase'     => array(
-                                'type' => array( 'string', 'null' ),
-                                'enum' => array( 'queued', 'dumping_db', 'archiving_files', 'uploading', 'submitting', 'completed', 'failed', 'unknown', null ),
+                            'phase'          => array(
+                                'type'        => array( 'string', 'null' ),
+                                'enum'        => array( 'queued', 'dumping_db', 'archiving_files', 'uploading', 'submitting', 'completed', 'failed', 'unknown', null ),
+                                'description' => 'Child phase; use progress_phase when present for Dashboard progress.',
                             ),
-                            'percent'   => array(
+                            'progress_phase' => array(
+                                'type'        => 'string',
+                                'enum'        => array( 'uploading', 'submitting', 'completed', 'failed' ),
+                                'description' => 'Dashboard stage: uploading means copying to Dashboard; submitting means finalizing.',
+                            ),
+                            'percent'        => array(
                                 'type'    => array( 'integer', 'null' ),
                                 'minimum' => 0,
                                 'maximum' => 100,

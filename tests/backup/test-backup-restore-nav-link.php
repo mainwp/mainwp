@@ -208,6 +208,35 @@ class MainWP_Backup_Restore_Nav_Link_Test extends MainWP_Abilities_Test_Case {
 		$this->assertStringContainsString( 'page=SiteRestore', $native_off, 'Native off: the legacy restore link remains.' );
 	}
 
+	/** The Dashboard browser downloads the chosen archive. Only the restore screen location goes to the Child. */
+	public function test_legacy_restore_keeps_download_in_the_dashboard_browser() {
+		$this->as_admin();
+		$site_id = $this->create_test_site();
+		$website = MainWP_DB::instance()->get_website_by_id( $site_id );
+		foreach ( array( '0', 'sites' ) as $directory ) {
+			$path = $directory . '/' . $site_id . '/full backup.zip';
+			$link = admin_url( '?sig=fixture' . ( 'sites' === $directory ? '&root=private' : '' ) . '&mwpdl=' . rawurlencode( $path ) );
+			ob_start();
+			\MainWP\Dashboard\MainWP_Site_Open::open_site_restore( $website, $link, 123 );
+			$html = ob_get_clean();
+			$this->assertSame( 1, preg_match( '/href="([^"]+)" download/', $html, $download ) );
+			$this->assertSame( $link, html_entity_decode( $download[1] ) );
+			$this->assertSame( 1, preg_match( '/href="([^"]+)"[^>]*>Open Child restore</', $html, $child ) );
+			parse_str( wp_parse_url( html_entity_decode( $child[1] ), PHP_URL_QUERY ), $params );
+			$this->assertSame( (string) $site_id, $params['websiteid'] );
+			$this->assertSame( 'options-general.php?page=mainwp_child_tab&tab=restore-clone', base64_decode( $params['location'] ) );
+			$this->assertArrayNotHasKey( 'f', $params );
+			$this->assertStringNotContainsString( 'sig=', $child[1] );
+			$this->assertStringNotContainsString( 'redirectForm', $html );
+		}
+
+		$other = MainWP_DB::instance()->get_website_by_id( $this->create_test_site() );
+		ob_start();
+		\MainWP\Dashboard\MainWP_Site_Open::open_site_restore( $other, $link, 123 );
+		$html = ob_get_clean();
+		$this->assertStringNotContainsString( 'href=', $html, 'An archive must belong to the site being restored.' );
+	}
+
 	/**
 	 * Under native backups the list drops the "Backup Details" heading: the
 	 * legacy section's own header and intro explain the archives, and the

@@ -274,9 +274,11 @@ class MainWP_Backup_File_Manager { // phpcs:ignore Generic.Classes.OpeningBraceS
         if ( is_wp_error( $dir ) ) {
             throw new MainWP_Exception( esc_html( $dir->get_error_message() ), null, MainWP_Backup_Error_Codes::ERR_PRIVATE_ROOT_UNAVAILABLE ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The message is escaped; the final argument is an error code.
         }
+        $guard    = static::open_download_guard( $local_file );
         $progress = static function ( $file ) use ( $local_file ) {
             if ( $file === $local_file ) {
                 static::refresh_download_lock( $local_file );
+                MainWP_Backup_Monitor::touch_native_leases( MainWP_Backup_Monitor::DEFAULT_SLOT_LEASE_SECONDS );
             }
         };
         add_action( 'mainwp_download_to_file_progress', $progress );
@@ -405,7 +407,71 @@ class MainWP_Backup_File_Manager { // phpcs:ignore Generic.Classes.OpeningBraceS
             static::fire_downloaded_action( $website, $local_file, true );
         } finally {
             remove_action( 'mainwp_download_to_file_progress', $progress );
+            fclose( $guard ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- paired with the archive guard descriptor.
         }
+    }
+
+    /**
+     * Hold a stable writer guard through transfer, partial-file resets and hashing.
+     *
+     * @param string $local_file Download target path.
+     * @return resource
+     * @throws MainWP_Exception When another writer owns the archive.
+     */
+    private static function open_download_guard( string $local_file ) {
+        // phpcs:disable WordPress.WP.AlternativeFunctions -- the stable writer sidecar must survive replacement of the partial archive.
+        $mutex = fopen( $local_file . '.downloading.reclaim', 'c' );
+        $guard = false;
+        $error = MainWP_Backup_Error_Codes::ERR_PERMISSIONS;
+        if ( false !== $mutex ) {
+            try {
+                if ( flock( $mutex, LOCK_EX ) ) {
+                    try {
+                        $guard = fopen( $local_file . '.downloading.writer', 'c+b' );
+                        if ( false !== $guard && ( ! flock( $guard, LOCK_EX | LOCK_NB )
+                            || ( ( isset( static::$owned_download_locks[ $local_file . '.downloading' ] ) || file_exists( $local_file . '.downloading' ) ) && ! static::owns_download_lock( $local_file ) ) ) ) {
+                            fclose( $guard );
+                            $guard = false;
+                            $error = MainWP_Backup_Error_Codes::ERR_ALREADY_RUNNING;
+                        }
+                    } finally {
+                        flock( $mutex, LOCK_UN );
+                    }
+                }
+            } finally {
+                fclose( $mutex );
+            }
+        }
+        if ( false === $guard ) {
+            throw new MainWP_Exception( esc_html( MainWP_Backup_Error_Codes::message( $error ) ), null, esc_attr( $error ) );
+        }
+        return $guard;
+        // phpcs:enable WordPress.WP.AlternativeFunctions
+    }
+
+    /**
+     * Refuse stale-sidecar reclamation while a transfer still holds the archive.
+     *
+     * @param string $lock_file Sidecar path, read under its reclaim mutex.
+     * @return bool
+     */
+    private static function download_target_is_busy( string $lock_file ): bool {
+        if ( ! str_ends_with( $lock_file, '.downloading' ) ) {
+            return false;
+        }
+        $local_file = substr( $lock_file, 0, -strlen( '.downloading' ) );
+        // Keep this pathname after release, like the reclaim mutex, to avoid splitting waiters across inodes.
+        // phpcs:disable WordPress.WP.AlternativeFunctions -- the advisory guard never changes archive bytes.
+        $guard = fopen( $local_file . '.downloading.writer', 'c+b' );
+        if ( false === $guard ) {
+            return true;
+        }
+        try {
+            return ! flock( $guard, LOCK_EX | LOCK_NB );
+        } finally {
+            fclose( $guard );
+        }
+        // phpcs:enable WordPress.WP.AlternativeFunctions
     }
 
     /**
@@ -440,10 +506,18 @@ class MainWP_Backup_File_Manager { // phpcs:ignore Generic.Classes.OpeningBraceS
      * @param string $path Cached artifact path.
      * @param string $expected Child digest.
      * @return bool Whether the cached bytes match the recorded digest.
-     * @throws MainWP_Exception When hashing loses its lease or cannot open the artifact.
+     * @throws MainWP_Exception When hashing loses its lease, cannot open the artifact or another writer owns it.
      */
     public static function matches_sha256( string $path, string $expected ): bool {
-        return static::is_sha256( $expected ) && hash_equals( $expected, static::hash_artifact( $path ) );
+        if ( ! static::is_sha256( $expected ) ) {
+            return false;
+        }
+        $guard = static::open_download_guard( $path );
+        try {
+            return hash_equals( $expected, static::hash_artifact( $path ) );
+        } finally {
+            fclose( $guard ); // phpcs:ignore WordPress.WP.AlternativeFunctions -- paired with the archive guard descriptor.
+        }
     }
 
     // phpcs:disable Squiz.Commenting.FunctionCommentThrowTag -- the registry factory throws MainWP_Exception.
@@ -907,9 +981,8 @@ class MainWP_Backup_File_Manager { // phpcs:ignore Generic.Classes.OpeningBraceS
      * Method acquire_download_lock()
      *
      * Acquire the download lock for a backup file. The lock is a sidecar
-     * file with a one hour TTL; a stale or corrupt lock is replaced. TTL
-     * expiry alone covers crash recovery on every platform, so no process
-     * checks are used.
+     * file with an activity lease. A stale or corrupt lock is replaced
+     * only when its writer guard is free; process death frees that guard.
      *
      * Publication prefers an exclusive hard link to a complete payload, so
      * processes racing the same missing lock cannot both acquire: one wins and
@@ -999,7 +1072,7 @@ class MainWP_Backup_File_Manager { // phpcs:ignore Generic.Classes.OpeningBraceS
             // per-path mutex) and the exclusive create retried, so only
             // one of several racers wins the recreate.
             $data  = json_decode( (string) @file_get_contents( $lock_file ), true ); // phpcs:ignore WordPress.WP.AlternativeFunctions, WordPress.PHP.NoSilencedErrors -- local lock file; a racer may delete it between publication and this read.
-            $stale = is_array( $data ) && ( time() - (int) ( isset( $data['started'] ) ? $data['started'] : 0 ) ) > HOUR_IN_SECONDS;
+            $stale = is_array( $data ) && ( time() - (int) ( isset( $data['started'] ) ? $data['started'] : 0 ) ) > MainWP_Backup_Monitor::DEFAULT_SLOT_LEASE_SECONDS;
             if ( ! is_array( $data ) ) {
                 // An empty lock may be a writer mid-publication until its age no longer explains a live writer.
                 clearstatcache( true, $lock_file );
@@ -1019,6 +1092,27 @@ class MainWP_Backup_File_Manager { // phpcs:ignore Generic.Classes.OpeningBraceS
         }
 
         return false;
+    }
+
+    /**
+     * Whether this process still holds the download lock it acquired.
+     *
+     * A lock left without a refresh for its TTL can be reclaimed by another
+     * process, which writes its own token; a holder checks this before it
+     * publishes or deletes anything under the lock.
+     *
+     * @param string $local_file Absolute path of the download target.
+     * @return bool
+     */
+    public static function owns_download_lock( string $local_file ): bool {
+        $lock_file = $local_file . '.downloading';
+        $owned     = static::$owned_download_locks[ $lock_file ] ?? '';
+        clearstatcache( true, $lock_file );
+        if ( '' === $owned || ! is_file( $lock_file ) ) {
+            return false;
+        }
+        $data = json_decode( (string) @file_get_contents( $lock_file ), true ); // phpcs:ignore WordPress.WP.AlternativeFunctions, WordPress.PHP.NoSilencedErrors -- local lock file; a reclaimer may replace it during the read.
+        return is_array( $data ) && isset( $data['token'] ) && hash_equals( $owned, (string) $data['token'] );
     }
 
     /**
@@ -1110,14 +1204,14 @@ class MainWP_Backup_File_Manager { // phpcs:ignore Generic.Classes.OpeningBraceS
                 // Re-read under the mutex: only the exact still-stale state
                 // may be deleted, never a fresh lock a winner just wrote.
                 $data  = json_decode( (string) @file_get_contents( $lock_file ), true ); // phpcs:ignore WordPress.WP.AlternativeFunctions, WordPress.PHP.NoSilencedErrors -- local lock file.
-                $stale = is_array( $data ) && ( time() - (int) ( isset( $data['started'] ) ? $data['started'] : 0 ) ) > HOUR_IN_SECONDS;
+                $stale = is_array( $data ) && ( time() - (int) ( isset( $data['started'] ) ? $data['started'] : 0 ) ) > MainWP_Backup_Monitor::DEFAULT_SLOT_LEASE_SECONDS;
                 if ( ! is_array( $data ) ) {
                     // An empty lock may be a writer mid-publication until its age no longer explains a live writer.
                     clearstatcache( true, $lock_file );
                     $mtime = @filemtime( $lock_file ); // phpcs:ignore WordPress.PHP.NoSilencedErrors -- a vanished file must refuse reclamation.
                     $stale = false !== $mtime && time() - $mtime > static::LOCK_PUBLICATION_GRACE_SECONDS;
                 }
-                if ( ! $stale ) {
+                if ( ! $stale || static::download_target_is_busy( $lock_file ) ) {
                     return false;
                 }
                 wp_delete_file( $lock_file );
@@ -1136,9 +1230,9 @@ class MainWP_Backup_File_Manager { // phpcs:ignore Generic.Classes.OpeningBraceS
      * Release the download lock for a backup file. A lock this process
      * acquired is only deleted while it still carries this process's
      * token: when another process stale-replaced it, deleting the file
-     * would release a lock someone else now holds. A caller that never
-     * acquired (an administrative clear) keeps the old unconditional
-     * delete.
+     * would release a lock someone else now holds. Retain the last token
+     * for repeated cleanup in this request. A caller that never acquired
+     * this path keeps the existing administrative clear.
      *
      * @param string $local_file Absolute path of the download target.
      *
@@ -1148,13 +1242,11 @@ class MainWP_Backup_File_Manager { // phpcs:ignore Generic.Classes.OpeningBraceS
         $lock_file = $local_file . '.downloading';
 
         if ( ! file_exists( $lock_file ) ) {
-            unset( static::$owned_download_locks[ $lock_file ] );
             return;
         }
 
         $owned = isset( static::$owned_download_locks[ $lock_file ] ) ? static::$owned_download_locks[ $lock_file ] : '';
         if ( '' !== $owned ) {
-            unset( static::$owned_download_locks[ $lock_file ] );
             // phpcs:disable WordPress.WP.AlternativeFunctions -- ownership checks must serialize with stale replacement.
             $mutex = @fopen( $lock_file . '.reclaim', 'c' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors -- an unserialized delete could remove a new owner's lock.
             if ( false === $mutex ) {

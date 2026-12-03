@@ -173,9 +173,13 @@ class MainWP_Backup_Download {
         foreach ( array( '_wpnonce', 'token', 'site_id', 'snapshot_id', 'file' ) as $field ) {
             $query[ $field ] = isset( $_GET[ $field ] ) && is_string( $_GET[ $field ] ) ? sanitize_text_field( wp_unslash( $_GET[ $field ] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- redeem_download verifies the nonce.
         }
-        $path = self::redeem_download( $query );
+        $prepare = isset( $_GET['mainwp_download_prepare'] ) && '1' === $_GET['mainwp_download_prepare']; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Both redemption paths verify the nonce and token.
+        $path    = $prepare ? self::redeem_segmented_download( $query ) : self::redeem_download( $query );
         if ( is_wp_error( $path ) ) {
             wp_die( esc_html( $path->get_error_message() ), '', array( 'response' => 403 ) );
+        }
+        if ( $prepare ) {
+            wp_send_json( array( 'url' => $path ) );
         }
         while ( ob_get_level() ) {
             ob_end_clean();
@@ -184,6 +188,38 @@ class MainWP_Backup_Download {
         if ( is_wp_error( $result ) ) {
             wp_die( esc_html( $result->get_error_message() ), '', array( 'response' => 500 ) );
         }
+    }
+
+    /**
+     * Consume the snapshot token before handing a signed private URL to the worker.
+     *
+     * @param array $query Snapshot download credentials.
+     * @return string|\WP_Error Signed URL, or the existing redemption refusal.
+     */
+    public static function redeem_segmented_download( array $query ): string|\WP_Error {
+        $path = self::redeem_download( $query );
+        if ( is_wp_error( $path ) ) {
+            return $path;
+        }
+        $root = MainWP_Backup_Private_Root::resolve();
+        clearstatcache( true, $path );
+        $size  = filesize( $path );
+        $mtime = filemtime( $path );
+        if ( is_wp_error( $root ) || false === $size || false === $mtime ) {
+            return self::refusal( 'unavailable' );
+        }
+        $sig = MainWP_System_Utility::get_download_sig(
+            $path,
+            array(
+                'size'  => $size,
+                'mtime' => $mtime,
+            )
+        );
+        if ( '' === $sig ) {
+            return self::refusal( 'unavailable' );
+        }
+        // realpath() returns backslashes on Windows, but the root is normalized and parse_init() splits the link on '/'.
+        return admin_url( '?root=private&sig=' . $sig . '&mwpdl=' . rawurlencode( substr( wp_normalize_path( $path ), strlen( trailingslashit( $root ) ) ) ) );
     }
 
     /**

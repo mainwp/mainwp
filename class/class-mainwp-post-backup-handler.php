@@ -1270,25 +1270,23 @@ class MainWP_Post_Backup_Handler extends MainWP_Post_Base_Handler { // phpcs:ign
     /**
      * Method build_task_progress_response()
      *
-     * Shape a progress row into the poll response: the human label
-     * derives from the child machine phase, and the percentage prefers
-     * file counters over bytes.
+     * Project Child work and Dashboard copying without treating either as a saved snapshot.
      *
      * @param object|null $row Progress row, or null when none exists.
+     * @param bool        $run_open Whether phase-less legacy download evidence belongs to an open run.
      *
      * @return array Response with status, phase, label, counters, percent.
      */
-    public static function build_task_progress_response( ?object $row ): array {
-        if ( empty( $row ) || ( empty( $row->child_phase ) && empty( $row->child_backup_task_id ) ) ) {
+    public static function build_task_progress_response( ?object $row, bool $run_open = false ): array {
+        $has_download = ! empty( $row->fetchResult['full'] ) || ! empty( $row->fetchResult['db'] ) || ! empty( $row->fetchResult['artifacts'] );
+        if ( empty( $row ) || ( empty( $row->child_phase ) && empty( $row->child_backup_task_id ) && ! ( $has_download && $run_open ) ) ) {
             return array( 'status' => 'idle' );
         }
 
         $phase = MainWP_Backup_Task_Phase::tryFrom( (string) $row->child_phase );
 
         $status = 'running';
-        if ( MainWP_Backup_Task_Phase::COMPLETED === $phase ) {
-            $status = 'completed';
-        } elseif ( MainWP_Backup_Task_Phase::FAILED === $phase ) {
+        if ( MainWP_Backup_Task_Phase::FAILED === $phase ) {
             $status = 'failed';
         }
 
@@ -1305,6 +1303,11 @@ class MainWP_Post_Backup_Handler extends MainWP_Post_Base_Handler { // phpcs:ign
         $files_total     = (int) $row->files_total;
         $bytes_done      = (int) $row->bytes_downloaded;
         $bytes_expected  = (int) $row->bytes_expected;
+        $transfer        = null;
+        if ( 'failed' !== $status && ( MainWP_Backup_Task_Phase::COMPLETED === $phase || $has_download ) ) {
+            $transfer = self::dashboard_transfer_progress( $row );
+            $label    = __( 'Copying backup to Dashboard', 'mainwp' );
+        }
 
         // A file ratio is meaningful only while counters advance for the
         // current phase: the database dump (tables done) or the archiving walk
@@ -1322,6 +1325,12 @@ class MainWP_Post_Backup_Handler extends MainWP_Post_Base_Handler { // phpcs:ign
         } elseif ( $bytes_expected > 0 ) {
             $percent = (int) round( min( 100, $bytes_done * 100 / $bytes_expected ) );
         }
+        if ( null !== $transfer ) {
+            $percent = $transfer['bytes_expected'] > 0 ? (int) round( min( 100, $transfer['bytes_done'] * 100 / $transfer['bytes_expected'] ) ) : null;
+            if ( $transfer['bytes_expected'] > 0 && $transfer['bytes_done'] >= $transfer['bytes_expected'] ) {
+                $label = __( 'Recording backup snapshot', 'mainwp' );
+            }
+        }
 
         // A running phase never reads 100%; completion is signalled by the
         // terminal status, not a full bar mid-phase.
@@ -1329,7 +1338,7 @@ class MainWP_Post_Backup_Handler extends MainWP_Post_Base_Handler { // phpcs:ign
             $percent = 99;
         }
 
-        return array(
+        $response = array(
             'status'          => $status,
             'phase'           => (string) $row->child_phase,
             'label'           => $label,
@@ -1339,6 +1348,78 @@ class MainWP_Post_Backup_Handler extends MainWP_Post_Base_Handler { // phpcs:ign
             'bytes_done'      => $bytes_done,
             'bytes_expected'  => $bytes_expected,
             'percent'         => $percent,
+        );
+        if ( null !== $transfer ) {
+            $response['child_bytes_done']     = $bytes_done;
+            $response['child_bytes_expected'] = $bytes_expected;
+            $response['dashboard_transfer']   = $transfer;
+            $response['progress_phase']       = $transfer['bytes_expected'] > 0 && $transfer['bytes_done'] >= $transfer['bytes_expected'] ? 'submitting' : 'uploading';
+        }
+        return $response;
+    }
+
+    /**
+     * Read copied bytes without treating a full file as a saved snapshot.
+     *
+     * @param object $row Stored run progress.
+     * @return array Transfer counters, independent of Child archive counters.
+     */
+    private static function dashboard_transfer_progress( object $row ): array {
+        $result = is_array( $row->fetchResult ?? null ) ? $row->fetchResult : array();
+        $paths  = array();
+        if ( ! empty( $result['full'] ) || ! empty( $result['db'] ) ) {
+            foreach ( array(
+                'full' => 'downloadedFULL',
+                'db'   => 'downloadedDB',
+            ) as $role => $column ) {
+                if ( empty( $result[ $role ] ) ) {
+                    continue;
+                }
+                $size = empty( $result['full'] ) || empty( $result['db'] ) ? ( $result['size'] ?? 0 ) : 0;
+                foreach ( (array) ( $result['artifacts'] ?? array() ) as $artifact ) {
+                    if ( ( $artifact['file'] ?? '' ) === $result[ $role ] ) {
+                        $size = $artifact['size'] ?? 0;
+                        break;
+                    }
+                }
+                $paths[] = array(
+                    'path' => (string) $row->$column,
+                    'size' => max( 0, (int) $size ),
+                );
+            }
+        } elseif ( ! empty( $result['artifacts'] ) && is_array( $result['artifacts'] ) ) {
+            $dir = MainWP_Backup_Private_Root::site_path( (int) $row->wp_id );
+            if ( ! is_wp_error( $dir ) ) {
+                $dir .= MainWP_Backup_Executor::run_dir_name( (string) $row->child_backup_task_id ) . '/';
+                foreach ( $result['artifacts'] as $artifact ) {
+                    $paths[] = array(
+                        'path'          => MainWP_Backup_File_Manager::normalize_filename( $dir . MainWP_Utility::sanitize_file_name( basename( (string) ( $artifact['file'] ?? '' ) ) ) ),
+                        'size'          => max( 0, (int) ( $artifact['size'] ?? 0 ) ),
+                        'empty_allowed' => 'tombstones' === ( $artifact['role'] ?? '' ) && isset( $artifact['size'] ) && 0 === (int) $artifact['size'],
+                    );
+                }
+            }
+        }
+        $done  = 0;
+        $total = 0;
+        $known = ! empty( $paths );
+        foreach ( $paths as $entry ) {
+            $total += $entry['size'];
+            $known  = $known && ( $entry['size'] > 0 || ! empty( $entry['empty_allowed'] ) );
+            $path   = $entry['path'];
+            if ( '' !== $path && MainWP_Backup_Private_Root::is_within_private_site_dir( $path, (int) $row->wp_id ) ) {
+                clearstatcache( true, $path );
+                if ( is_file( $path ) ) {
+                    $size = filesize( $path );
+                    if ( false !== $size ) {
+                        $done += $size;
+                    }
+                }
+            }
+        }
+        return array(
+            'bytes_done'     => $done,
+            'bytes_expected' => $known ? $total : 0,
         );
     }
 
@@ -1555,10 +1636,12 @@ class MainWP_Post_Backup_Handler extends MainWP_Post_Base_Handler { // phpcs:ign
             $type   = isset( $_POST['type'] ) ? sanitize_text_field( wp_unslash( $_POST['type'] ) ) : '';
             $url    = isset( $_POST['url'] ) ? sanitize_text_field( wp_unslash( $_POST['url'] ) ) : '';
             $local  = isset( $_POST['local'] ) ? sanitize_text_field( wp_unslash( $_POST['local'] ) ) : '';
+            $size   = isset( $_POST['size'] ) && is_numeric( $_POST['size'] ) ? (int) $_POST['size'] : 0;
+            $size   = $size > 0 ? $size : false;
             $result = MainWP_Backup_Executor::with_backup_hold(
                 $site_id,
-                static function () use ( $site_id, $type, $url, $local ) {
-                    return MainWP_Backup_File_Manager::backup_download_file( $site_id, $type, $url, $local );
+                static function () use ( $site_id, $type, $url, $local, $size ) {
+                    return MainWP_Backup_File_Manager::backup_download_file( $site_id, $type, $url, $local, $size );
                 },
                 true
             );

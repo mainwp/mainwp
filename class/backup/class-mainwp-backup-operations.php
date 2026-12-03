@@ -1002,7 +1002,8 @@ class MainWP_Backup_Operations { // phpcs:ignore Generic.Classes.OpeningBraceSam
         if ( is_wp_error( $history ) ) {
             return $history;
         }
-        return self::task_action_result( MainWP_Manage_Backups_Handler::remove_backup_result( $task_id, $delete_snapshots, true ), (int) $task->completed < (int) $task->last_run ? MainWP_Backup_Error_Codes::ERR_ALREADY_RUNNING : 'mainwp_operation_failed' );
+        $result = MainWP_Manage_Backups_Handler::remove_backup_result( $task_id, $delete_snapshots, true );
+        return self::task_action_result( $result, (int) $task->completed < (int) $task->last_run || ! empty( $result['deleting'] ) ? MainWP_Backup_Error_Codes::ERR_ALREADY_RUNNING : 'mainwp_operation_failed' );
     }
 
     /**
@@ -3017,6 +3018,13 @@ class MainWP_Backup_Operations { // phpcs:ignore Generic.Classes.OpeningBraceSam
             $warnings[] = __( 'The preview lists up to 500 snapshots and 500 cloud copies. Confirmation deletes the full selection.', 'mainwp' );
         }
         $refusals = (int) $task->completed < (int) $task->last_run ? array( self::safe_error( MainWP_Backup_Error_Codes::ERR_ALREADY_RUNNING ) ) : array();
+        $deletion = MainWP_Manage_Backups_Handler::task_deletion_status( $task_id );
+        if ( null !== $deletion && 'running' === $deletion['status'] ) {
+            $refusals[] = array(
+                'code'    => MainWP_Backup_Error_Codes::ERR_ALREADY_RUNNING,
+                'message' => __( 'This backup task is already being deleted. Check back later to see whether it finished.', 'mainwp' ),
+            );
+        }
         return self::backup_preview(
             array(
                 'task_id'                => $task_id,

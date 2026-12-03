@@ -115,7 +115,7 @@ class MainWP_System { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Conte
      *
      * @var string Current plugin version.
      */
-    public static $version = '6.5.1'; // NOSONAR.
+    public static $version = '6.5.2'; // NOSONAR.
 
     /**
      * Private static variable to hold the single instance of the class.
@@ -938,24 +938,17 @@ class MainWP_System { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Conte
             }
             $private_root = isset( $_GET['root'] ) && 'private' === $_GET['root'];
             if ( $private_root ) {
-                if ( ! is_user_logged_in() ) {
-                    return;
-                }
-                if ( wp_doing_cron() || ( defined( 'WP_CLI' ) && WP_CLI ) ) {
-                    return;
-                }
-                if ( ! MainWP_System_Utility::is_admin() || ! \mainwp_current_user_can( 'dashboard', 'execute_backups' ) || ! \mainwp_current_user_can( 'dashboard', 'download_backups' ) ) {
-                    return;
-                }
+                // Legacy panel links can contain the native separators returned by realpath().
                 $mwpdl    = isset( $_REQUEST['mwpdl'] ) ? wp_unslash( $_REQUEST['mwpdl'] ) : '';
                 $decoded  = rawurldecode( $mwpdl );
-                $segments = explode( '/', $decoded );
+                $segments = explode( '/', '\\' === DIRECTORY_SEPARATOR ? wp_normalize_path( $decoded ) : $decoded );
                 $site_id  = isset( $segments[1] ) ? (int) $segments[1] : 0;
                 if ( 'sites' !== ( $segments[0] ?? '' ) || $site_id <= 0 || ( $segments[1] ?? '' ) !== (string) $site_id || empty( $segments[2] ) ) {
+                    // Private links enforce Dashboard rights even when the path is invalid.
+                    self::authorize_archive_download_user();
                     return;
                 }
-                $website = MainWP_DB::instance()->get_website_by_id( $site_id );
-                if ( empty( $website ) || ! MainWP_System_Utility::can_edit_website( $website ) || ! \mainwp_current_user_can( 'site', $site_id ) ) {
+                if ( ! self::authorize_site_archive_download( $site_id ) ) {
                     return;
                 }
                 $mwpDir = MainWP_Backup_Private_Root::resolve();
@@ -967,14 +960,17 @@ class MainWP_System { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Conte
                     return;
                 }
             } else {
-                $mwpdl    = isset( $_REQUEST['mwpdl'] ) ? wp_unslash( $_REQUEST['mwpdl'] ) : '';
-                $segments = explode( '/', ltrim( strtolower( wp_normalize_path( rawurldecode( $mwpdl ) ) ), '/' ) );
+                $mwpdl = isset( $_REQUEST['mwpdl'] ) ? wp_unslash( $_REQUEST['mwpdl'] ) : '';
+                $parts = self::legacy_download_path_parts( rawurldecode( $mwpdl ) );
                 // Diagnostics must pass the user-bound admin-post checks.
-                while ( isset( $segments[0] ) && ( '' === $segments[0] || '.' === $segments[0] ) ) {
-                    array_shift( $segments );
-                }
-                if ( strtolower( MainWP_Backup_Diagnostics::SUBDIR ) === ( $segments[0] ?? '' ) ) {
+                if ( strtolower( MainWP_Backup_Diagnostics::SUBDIR ) === ( $parts[0] ?? '' ) ) {
                     return;
+                }
+                if ( '0' === ( $parts[0] ?? '' ) && MainWP_Utility::ctype_digit( $parts[1] ?? '' ) ) {
+                    $site_id = (int) $parts[1];
+                    if ( $site_id <= 0 || $parts[1] !== (string) $site_id || ! self::authorize_site_archive_download( $site_id ) ) {
+                        self::refuse_download( 403 );
+                    }
                 }
                 $mwpDir = MainWP_System_Utility::get_mainwp_dir();
                 $mwpDir = $mwpDir[0];
@@ -1001,20 +997,86 @@ class MainWP_System { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Conte
             $valid_sig = ! stristr( rawurldecode( $mwpdl ), '..' ) && MainWP_System_Utility::valid_download_sig( $file, $sig_value );
 
             if ( $hasWPFileSystem && $wp_filesystem->exists( $file ) && $valid_sig ) {
+                $signature = json_decode( rawurldecode( $sig_value ), true );
+                if ( 2 === ( $signature['version'] ?? null ) ) {
+                    clearstatcache( true, $file );
+                    if ( filesize( $file ) !== $signature['size'] || filemtime( $file ) !== $signature['mtime'] ) {
+                        self::refuse_download( 409 );
+                    }
+                }
                 MainWP_System_Handler::instance()->upload_file( $file );
                 exit();
             }
 
-            status_header( 403 );
-            header( 'Content-Type: text/plain; charset=utf-8' );
-            echo 'Download link is invalid or expired.';
-            exit();
+            self::refuse_download( 403 );
         } elseif ( isset( $_GET['page'] ) ) {
             if ( MainWP_System_Utility::is_admin() && 'mainwp-setup' === $_GET['page'] ) {
                 MainWP_Setup_Wizard::get_instance();
             }
         }
         // phpcs:enable
+    }
+
+    /**
+     * Classify reserved download directories consistently with Windows path handling.
+     * Signature checks and file reads still use the original path.
+     *
+     * @param string $path Decoded upload-relative path.
+     * @return string[] Path components used only for authorization.
+     */
+    private static function legacy_download_path_parts( string $path ): array {
+        $parts = array();
+        foreach ( explode( '/', strtolower( wp_normalize_path( $path ) ) ) as $part ) {
+            $part = rtrim( $part, ' .' );
+            if ( '' !== $part ) {
+                $parts[] = $part;
+            }
+        }
+        return $parts;
+    }
+
+    /**
+     * Check access to an archive using the site ID in its path.
+     *
+     * @param int $site_id Site ID from the archive path.
+     * @return bool Whether the request may proceed to signature validation.
+     */
+    private static function authorize_site_archive_download( int $site_id ): bool {
+        if ( ! self::authorize_archive_download_user() ) {
+            return false;
+        }
+        $website = MainWP_DB::instance()->get_website_by_id( $site_id );
+        if ( empty( $website ) || ! MainWP_System_Utility::can_edit_website( $website ) || ! \mainwp_current_user_can( 'site', $site_id ) ) {
+            self::refuse_download( 403 );
+        }
+        return true;
+    }
+
+    /**
+     * Require Dashboard backup rights before looking up the site.
+     *
+     * @return bool False for logged-out, cron, or WP-CLI requests.
+     */
+    private static function authorize_archive_download_user(): bool {
+        if ( ! is_user_logged_in() || wp_doing_cron() || ( defined( 'WP_CLI' ) && WP_CLI ) ) {
+            return false;
+        }
+        if ( ! MainWP_System_Utility::is_admin() || ! \mainwp_current_user_can( 'dashboard', 'execute_backups' ) || ! \mainwp_current_user_can( 'dashboard', 'download_backups' ) ) {
+            self::refuse_download( 403 );
+        }
+        return true;
+    }
+
+    /**
+     * Keep refusals out of the attachment stream.
+     *
+     * @param int $status HTTP status for the refusal.
+     */
+    private static function refuse_download( int $status ): never {
+        status_header( $status );
+        header( 'Content-Type: text/plain; charset=utf-8' );
+        echo 409 === $status ? 'The backup archive has changed.' : 'Download link is invalid or expired.';
+        exit();
     }
 
     /**
@@ -1495,6 +1557,8 @@ class MainWP_System { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Conte
             wp_enqueue_script( 'mainwp-managesites-import', MAINWP_PLUGIN_URL . 'assets/js/mainwp-managesites-import.js', array(), $this->current_version, true );
             wp_enqueue_script( 'mainwp-plugins-themes', MAINWP_PLUGIN_URL . 'assets/js/mainwp-plugins-themes.js', array(), $this->current_version, true );
             wp_enqueue_script( 'mainwp-backups', MAINWP_PLUGIN_URL . 'assets/js/mainwp-backups.js', array(), $this->current_version, true );
+            wp_enqueue_script( 'mainwp-download', MAINWP_PLUGIN_URL . 'assets/js/mainwp-download.js', array(), $this->current_version, true );
+            wp_localize_script( 'mainwp-download', 'mainwpDownload', array( 'workerUrl' => MAINWP_PLUGIN_URL . 'assets/js/mainwp-download-worker.js' ) );
             wp_enqueue_script( 'mainwp-posts', MAINWP_PLUGIN_URL . 'assets/js/mainwp-posts.js', array(), $this->current_version, true );
             wp_enqueue_script( 'mainwp-users', MAINWP_PLUGIN_URL . 'assets/js/mainwp-users.js', array(), $this->current_version, true );
             wp_enqueue_script( 'mainwp-clients', MAINWP_PLUGIN_URL . 'assets/js/mainwp-clients.js', array(), $this->current_version, true );

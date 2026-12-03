@@ -1321,6 +1321,29 @@ class MainWP_System_Handler { // phpcs:ignore Generic.Classes.OpeningBraceSameLi
      * @uses  \MainWP\Dashboard\MainWP_Utility::ends_with()
      */
     public function upload_file( $file ) {
+        $size  = filesize( $file );
+        $range = self::parse_download_range( isset( $_SERVER['HTTP_RANGE'] ) ? wp_unslash( $_SERVER['HTTP_RANGE'] ) : '', $size ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- The parser validates the complete Range grammar.
+        // This response has no ETag or Last-Modified value that could match If-Range.
+        if ( isset( $_SERVER['HTTP_IF_RANGE'][0] ) ) {
+            $range = null;
+        }
+        header( 'Accept-Ranges: bytes' );
+        if ( false === $range ) {
+            status_header( 416 );
+            header( 'Content-Range: bytes */' . $size );
+            header( 'Content-Length: 0' );
+            while ( ob_get_level() ) {
+                ob_end_clean();
+            }
+            exit();
+        }
+        $start  = null === $range ? 0 : $range[0];
+        $end    = null === $range ? $size - 1 : $range[1];
+        $length = $end - $start + 1;
+        status_header( null === $range ? 200 : 206 );
+        if ( null !== $range ) {
+            header( 'Content-Range: bytes ' . $start . '-' . $end . '/' . $size );
+        }
         header( 'Content-Description: File Transfer' );
         $dwl_fname = basename( $file );
         if ( 'tar.gz' === $dwl_fname || '.tar.gz' === $dwl_fname ) {
@@ -1329,14 +1352,38 @@ class MainWP_System_Handler { // phpcs:ignore Generic.Classes.OpeningBraceSameLi
         header( 'Content-Type: application/octet-stream' );
         header( 'Content-Disposition: attachment; filename="' . $dwl_fname . '"' );
         header( 'Expires: 0' );
-        header( 'Cache-Control: must-revalidate' );
-        header( 'Pragma: public' );
-        header( 'Content-Length: ' . filesize( $file ) );
+        header( 'Cache-Control: private, no-store' );
+        header( 'Content-Length: ' . $length );
         while ( ob_get_level() ) {
             ob_end_clean();
         }
-        $this->readfile_chunked( $file );
+        // Windows counts wall-clock time against max_execution_time, and a 1 GiB segment can outlast it.
+        \MainWP\Dashboard\MainWP_System_Utility::set_time_limit( 0 );
+        $this->readfile_chunked( $file, $start, $length );
         exit();
+    }
+
+    /**
+     * Resolve a single byte range, ignoring unsupported or malformed headers.
+     *
+     * @param mixed $header Request Range header.
+     * @param int   $size   File size in bytes.
+     * @return array|false|null Inclusive bounds, false when unsatisfiable, or null for a full response.
+     */
+    private static function parse_download_range( $header, $size ) {
+        if ( ! is_string( $header ) || ! preg_match( '/^bytes=(\d*)-(\d*)$/D', trim( $header ), $parts ) || ( '' === $parts[1] && '' === $parts[2] ) ) {
+            return null;
+        }
+        if ( $size <= 0 ) {
+            return false;
+        }
+        if ( '' === $parts[1] ) {
+            $suffix = (int) $parts[2];
+            return $suffix > 0 ? array( max( 0, $size - $suffix ), $size - 1 ) : false;
+        }
+        $start = (int) $parts[1];
+        $end   = '' === $parts[2] ? $size - 1 : min( (int) $parts[2], $size - 1 );
+        return $start < $size && $end >= $start ? array( $start, $end ) : false;
     }
 
     /**
@@ -1344,19 +1391,35 @@ class MainWP_System_Handler { // phpcs:ignore Generic.Classes.OpeningBraceSameLi
      *
      * Read Chunked File.
      *
-     * @param mixed $filename Name of file.
+     * @param mixed    $filename Name of file.
+     * @param int      $start    First byte to stream.
+     * @param int|null $length   Maximum bytes, or null to read through EOF.
      *
      * @return mixed echo $buffer|false|$handle.
      */
-    public function readfile_chunked( $filename ) {
-        $chunksize = 1024;
+    public function readfile_chunked( $filename, $start = 0, $length = null ) {
+        $chunksize = 65536;
         $handle    = fopen( $filename, 'rb' );
         if ( false === $handle ) {
             return false;
         }
+        if ( 0 !== fseek( $handle, $start ) ) {
+            fclose( $handle );
+            return false;
+        }
 
-        while ( ! feof( $handle ) ) {
-            $buffer = fread( $handle, $chunksize );
+        while ( ! feof( $handle ) && ( null === $length || $length > 0 ) ) {
+            $buffer = fread( $handle, null === $length ? $chunksize : min( $chunksize, $length ) );
+            if ( false === $buffer ) {
+                fclose( $handle );
+                return false;
+            }
+            if ( '' === $buffer ) {
+                break;
+            }
+            if ( null !== $length ) {
+                $length -= strlen( $buffer );
+            }
             echo $buffer; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
             if ( ob_get_length() ) {
                 ob_flush();
@@ -1365,7 +1428,8 @@ class MainWP_System_Handler { // phpcs:ignore Generic.Classes.OpeningBraceSameLi
             $buffer = null;
         }
 
-        return fclose( $handle );
+        $closed = fclose( $handle );
+        return $closed && ( null === $length || 0 === $length );
     }
 
     /**

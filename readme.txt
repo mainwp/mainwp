@@ -7,7 +7,7 @@ Plugin URI: https://mainwp.com
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 8.3
-Stable tag: 6.5.1
+Stable tag: 6.5.2
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -162,6 +162,18 @@ MainWP is pronounced as the word "Main" followed by the letters "WP" ("double-u 
 11. Dashboard Insights
 
 == Changelog ==
+
+= 6.5.2 - 12-03-2026 =
+
+* Security: Downloading an archive from the legacy Backups panel now requires current permission to access the site and download its backups.
+* Added: Test Restore can use an empty database created in your hosting control panel. Select it in the Built-In Backups settings when your host restricts database creation.
+* Fixed: Large backup archives can download in smaller parts on hosts that limit the size of a single response.
+* Fixed: Interrupted backup downloads can resume sooner from the partial file already on the Dashboard.
+* Fixed: Back Up Now shows the progress of the archive transfer and marks the backup complete once the Dashboard saves the snapshot.
+* Fixed: Backup history now shows why a backup stalled and identifies downloads that stopped because the transfer was too slow.
+* Fixed: Corrected PHP and WordPress compatibility warnings when updating or activating plugins.
+* Fixed: The REST API returns the full list of pending updates. API clients can filter the list to connected sites to match the Overview counts.
+* Updated: When deleting a backup task, you can preview the snapshots and cloud copies affected and see whether deletion is in progress, finished, or stopped.
 
 = 6.5.1 - 11-25-2026 =
 

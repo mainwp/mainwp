@@ -681,6 +681,11 @@ class MainWP_Download_To_File_Test extends MainWP_Backup_Test_Case {
 			$this->fail( 'Expected stall exception.' );
 		} catch ( MainWP_Exception $e ) {
 			$this->assertSame( 'mainwp_backup_stalled', $e->get_message_error_code() );
+			$this->assertStringContainsString( 'download stopped because the transfer was too slow', $e->getMessage() );
+			$this->assertStringNotContainsString( 'invalid status', $e->getMessage() );
+			$context = \MainWP\Dashboard\MainWP_Backup_Run_History::error_context( $e );
+			$this->assertSame( $e->getMessage(), $context['extra'] );
+			$this->assertStringNotContainsString( 'cURL error', $context['extra'] );
 		}
 	}
 

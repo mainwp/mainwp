@@ -3717,10 +3717,14 @@ class MainWP_Connect { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Cont
                 $message = esc_html__( 'The backup download was interrupted before completing. Partial data was kept. Try the download again.', 'mainwp' );
             }
             // phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- internal diagnostic context.
+            $backup_error = static::map_curl_errno_to_backup_error( $curl_errno, $curl_error );
+            if ( MainWP_Backup_Error_Codes::ERR_STALLED === $backup_error ) {
+                $message = esc_html__( 'The backup download stopped because the transfer was too slow.', 'mainwp' ) . ' ' . $message;
+            }
             throw new MainWP_Exception(
                 $message,
                 'cURL error ' . $curl_errno . ': ' . $curl_error,
-                static::map_curl_errno_to_backup_error( $curl_errno, $curl_error )
+                $backup_error
             );
             // phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
         }

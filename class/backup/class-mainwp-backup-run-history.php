@@ -181,7 +181,7 @@ class MainWP_Backup_Run_History {
     }
 
     /**
-     * Keep newer Child errors in history without changing transport classification.
+     * Keep Child stall reasons and newer errors without changing transport classification.
      *
      * @param \Throwable $error Request or Child failure.
      * @return array Error code and sanitized Child text or replay context.
@@ -194,6 +194,12 @@ class MainWP_Backup_Run_History {
             return array(
                 'code'  => $code,
                 'extra' => $extra,
+            );
+        }
+        if ( MainWP_Backup_Error_Codes::ERR_STALLED === $code ) {
+            return array(
+                'code'  => $code,
+                'extra' => MainWP_Backup_Error_Codes::sanitize_message( wp_specialchars_decode( $error->getMessage(), ENT_QUOTES ) ),
             );
         }
         if ( MainWP_Backup_Error_Codes::ERR_UNCLASSIFIED_ERROR === $code && preg_match( '/^mainwp_[a-z0-9_]{1,57}$/D', $child ) && MainWP_Backup_Operations::safe_error( $child )['code'] !== $child ) {
@@ -261,7 +267,7 @@ class MainWP_Backup_Run_History {
     }
 
     /**
-     * Use fixed messages for known codes and cleaned Child text for unknown codes.
+     * Use cleaned detail for stalls and unknown codes, and fixed messages otherwise.
      *
      * @param string $code Primary error code.
      * @param string $extra Exception context or an older stored message.
@@ -276,7 +282,7 @@ class MainWP_Backup_Run_History {
         if ( '' !== $detail ) {
             $safe['message'] .= ' ' . wp_specialchars_decode( $detail, ENT_QUOTES );
         }
-        if ( $safe['code'] !== $code && preg_match( '/^mainwp_[a-z0-9_]{1,57}$/D', $code ) ) {
+        if ( MainWP_Backup_Error_Codes::ERR_STALLED === $code || ( $safe['code'] !== $code && preg_match( '/^mainwp_[a-z0-9_]{1,57}$/D', $code ) ) ) {
             $message = trim( MainWP_Backup_Error_Codes::sanitize_message( $extra ) );
             if ( '' !== $message ) {
                 return array(

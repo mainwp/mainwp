@@ -3495,7 +3495,7 @@ class MainWP_Backup_Executor { // phpcs:ignore Generic.Classes.OpeningBraceSameL
             // Only a failure the Child reported ends the task: an unreadable answer
             // keeps the handle, so a later pass can still see the task complete.
             if ( 'failed' === $status['status'] && isset( $status['meta']['phase'] ) ) {
-                MainWP_Backup_Run_History::finalize_ref( $site_id, $task_id, 'update_gate', 'failed', MainWP_Backup_Error_Codes::code_for_exception( new MainWP_Exception( (string) ( $status['meta']['error'] ?? '' ), (string) ( $status['meta']['extra'] ?? '' ), is_string( $status['meta']['error_code'] ?? null ) ? $status['meta']['error_code'] : '' ) ), (string) ( $status['meta']['extra'] ?? '' ) );
+                self::record_update_gate_history( $site_id, $task_id, $status );
             }
             return $status;
         }
@@ -3673,7 +3673,7 @@ class MainWP_Backup_Executor { // phpcs:ignore Generic.Classes.OpeningBraceSameL
         }
 
         if ( 'running' !== $status['status'] ) {
-            MainWP_Backup_Run_History::finalize_ref( $site_id, $task_id, 'update_gate', 'completed' === $status['status'] && '' !== $downloaded ? 'completed' : 'failed', 'completed' !== $status['status'] ? MainWP_Backup_Error_Codes::code_for_exception( new MainWP_Exception( (string) ( $status['meta']['error'] ?? '' ), (string) ( $status['meta']['extra'] ?? '' ), is_string( $status['meta']['error_code'] ?? null ) ? $status['meta']['error_code'] : '' ) ) : '', (string) ( $status['meta']['extra'] ?? '' ) );
+            self::record_update_gate_history( $site_id, $task_id, $status, $downloaded );
             /**
              * Fires when the dashboard observes a backup task reach a terminal phase.
              *
@@ -3722,6 +3722,29 @@ class MainWP_Backup_Executor { // phpcs:ignore Generic.Classes.OpeningBraceSameL
         }
 
         return $status;
+    }
+
+    /**
+     * Record the terminal result of a pre-update backup.
+     *
+     * @param int    $site_id    Child site ID.
+     * @param string $task_id    Child backup task ID.
+     * @param array  $status     Mapped Child status and metadata.
+     * @param string $downloaded Archive collected by the Dashboard, if any.
+     */
+    private static function record_update_gate_history( int $site_id, string $task_id, array $status, string $downloaded = '' ): void {
+        $completed = 'completed' === $status['status'];
+        $extra     = (string) ( $status['meta']['extra'] ?? '' );
+        $code      = '';
+        if ( ! $completed ) {
+            $error = new MainWP_Exception( (string) ( $status['meta']['error'] ?? '' ), $extra, is_string( $status['meta']['error_code'] ?? null ) ? $status['meta']['error_code'] : '' );
+            $code  = MainWP_Backup_Error_Codes::code_for_exception( $error );
+            if ( MainWP_Backup_Error_Codes::ERR_STALLED === $code ) {
+                $extra = MainWP_Backup_Run_History::error_context( $error )['extra'];
+            }
+        }
+
+        MainWP_Backup_Run_History::finalize_ref( $site_id, $task_id, 'update_gate', $completed && '' !== $downloaded ? 'completed' : 'failed', $code, $extra );
     }
 
     /**

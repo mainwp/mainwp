@@ -18,6 +18,14 @@ use MainWP\Dashboard\MainWP_Backup_Operations;
  */
 class MainWP_Backup_Error_Codes_Test extends \WP_UnitTestCase {
 
+	/** A code shared by archive and transport stalls cannot assert either cause. */
+	public function test_stall_fallback_does_not_invent_invalid_status(): void {
+		$this->assertSame(
+			'Backup stopped making progress. Check the backup details and the child site error log, then try again.',
+			MainWP_Backup_Error_Codes::message( MainWP_Backup_Error_Codes::ERR_STALLED )
+		);
+	}
+
 	/**
 	 * Restore readers must retain these codes instead of reporting an unclassified error.
 	 *

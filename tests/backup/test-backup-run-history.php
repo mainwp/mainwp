@@ -545,6 +545,30 @@ class MainWP_Backup_Run_History_Test extends MainWP_Abilities_Test_Case {
 		$this->assertNull( $row['snapshot_id'] );
 	}
 
+	/** Child archive failures retain their reason through the scheduled driver. */
+	public function test_child_stall_survives_driver_and_history(): void {
+		$site = $this->site();
+		$task = $this->task( array( $site ) );
+		MainWP_Manage_Backups_Handler::execute_backup_task( $task, 1, true );
+		$message      = "Backup stopped making progress. Check 'archive' & retry.";
+		$this->answer = array(
+			'phase'      => 'failed',
+			'error'      => $message,
+			'error_code' => MainWP_Backup_Error_Codes::ERR_STALLED,
+		);
+		$this->finish_task( $task );
+		$row = $this->rows()[0];
+		$this->assertSame( 'failed', $row['outcome'] );
+		$this->assertSame( MainWP_Backup_Error_Codes::ERR_STALLED, $row['error_code'] );
+		$this->assertSame( $message, $row['message'] );
+		$read = MainWP_Backup_Run_History::query( array(), 1, 10, array( $site ) )['items'][0];
+		$this->assertSame( $message, $read['error']['message'] );
+		$this->assertStringNotContainsString( 'download', $read['message'] );
+		$ability = \MainWP\Dashboard\MainWP_Abilities_Backups::execute_list_backup_history( array( 'site_id_or_domain' => $site ) );
+		$this->assertSame( MainWP_Backup_Operations::safe_error( MainWP_Backup_Error_Codes::ERR_STALLED ), $ability['items'][0]['error'] );
+		$this->assertStringNotContainsString( "Check 'archive'", wp_json_encode( $ability ) );
+	}
+
 	/**
 	 * The task driver must keep a newer Child's reason through storage and reads.
 	 */
@@ -617,7 +641,7 @@ class MainWP_Backup_Run_History_Test extends MainWP_Abilities_Test_Case {
 	}
 
 	/**
-	 * Only unknown Child codes may select their supplied text.
+	 * Stall and unknown Child codes retain sanitized detail.
 	 *
 	 * @dataProvider history_child_messages
 	 * @param string $code Error code.
@@ -644,6 +668,11 @@ class MainWP_Backup_Run_History_Test extends MainWP_Abilities_Test_Case {
 		$unknown = 'mainwp_backup_new_child_error';
 		$generic = MainWP_Backup_Operations::safe_error( '' )['message'];
 		return array(
+			'stall detail'          => array( MainWP_Backup_Error_Codes::ERR_STALLED, 'Backup stopped making progress.', 'Backup stopped making progress.' ),
+			'download stall'        => array( MainWP_Backup_Error_Codes::ERR_STALLED, 'The backup download stopped because the transfer was too slow.', 'The backup download stopped because the transfer was too slow.' ),
+			'stall empty'           => array( MainWP_Backup_Error_Codes::ERR_STALLED, '', MainWP_Backup_Operations::safe_error( MainWP_Backup_Error_Codes::ERR_STALLED )['message'] ),
+			'stall blank'           => array( MainWP_Backup_Error_Codes::ERR_STALLED, '   ', MainWP_Backup_Operations::safe_error( MainWP_Backup_Error_Codes::ERR_STALLED )['message'] ),
+			'stall sensitive'       => array( MainWP_Backup_Error_Codes::ERR_STALLED, 'Cannot read ' . ABSPATH . 'archive.', 'Cannot read archive.' ),
 			'unknown Child'         => array( $unknown, 'Try a new backup.', 'Try a new backup.' ),
 			'64-byte code'          => array( 'mainwp_' . str_repeat( 'a', 57 ), 'Try a new backup.', 'Try a new backup.' ),
 			'65-byte code'          => array( 'mainwp_' . str_repeat( 'a', 58 ), 'Try a new backup.', $generic ),
@@ -2234,6 +2263,38 @@ class MainWP_Backup_Run_History_Test extends MainWP_Abilities_Test_Case {
 		$this->assertSame( 'running', $this->rows()[0]['outcome'] );
 		MainWP_Backup_Executor::get_backup_task_status( $site, $ref, 1 );
 		$this->assertSame( 'completed', $this->rows()[0]['outcome'] );
+	}
+
+	/**
+	 * Both passive polls and active backup requests record the Child's stall reason.
+	 *
+	 * @testWith [0]
+	 *           [1]
+	 */
+	public function test_update_gate_child_stall_retains_history_reason( int $budget ): void {
+		$site         = $this->site();
+		$ref          = MainWP_Backup_Executor::trigger_backup( $site );
+		$message      = 'Backup stopped making progress on the child site.';
+		$this->answer = array(
+			'phase'      => 'failed',
+			'error_code' => MainWP_Backup_Error_Codes::ERR_STALLED,
+			'error'      => $message,
+		);
+		$this->assertSame( 'failed', MainWP_Backup_Executor::get_backup_task_status( $site, $ref, $budget )['status'] );
+		$this->assertSame( $message, $this->rows()[0]['message'] );
+	}
+
+	/** Retaining stall detail must not change unrelated ad-hoc error classification. */
+	public function test_update_gate_unknown_error_keeps_existing_classification(): void {
+		$site         = $this->site();
+		$ref          = MainWP_Backup_Executor::trigger_backup( $site );
+		$this->answer = array(
+			'phase'      => 'failed',
+			'error_code' => 'mainwp_backup_new_child_error',
+			'error'      => 'Unrecognized Child failure.',
+		);
+		$this->assertSame( 'failed', MainWP_Backup_Executor::get_backup_task_status( $site, $ref, 1 )['status'] );
+		$this->assertSame( MainWP_Backup_Error_Codes::ERR_UNCLASSIFIED_ERROR, $this->rows()[0]['error_code'] );
 	}
 
 	/**

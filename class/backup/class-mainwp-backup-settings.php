@@ -58,6 +58,14 @@ class MainWP_Backup_Settings { // phpcs:ignore Generic.Classes.OpeningBraceSameL
     public const MAX_START_OFFSET_MINUTES = 60;
 
     /**
+     * Option holding the user-created database Test Restore runs in. Empty means
+     * each run creates and drops its own mainwp_tr_ database.
+     *
+     * @var string
+     */
+    public const TEST_RESTORE_DATABASE_OPTION = 'mainwp_testrestore_database';
+
+    /**
      * Whether the most recent handle_settings_post() call silently forced
      * archive encryption off because no recovery passphrase (recovery
      * blob) existed yet. Read by the settings save handler immediately
@@ -268,6 +276,36 @@ class MainWP_Backup_Settings { // phpcs:ignore Generic.Classes.OpeningBraceSameL
             return; // Nothing to mirror before the rename migration has run.
         }
         MainWP_Utility::update_option( 'mainwp_enableLegacyBackupFeature', (int) ! empty( $value ) );
+    }
+
+    /**
+     * Test Restore database name as stored, trimmed; '' when unset.
+     *
+     * @return string
+     */
+    public static function get_test_restore_database(): string {
+        $value = get_option( self::TEST_RESTORE_DATABASE_OPTION, '' );
+        return is_string( $value ) ? trim( $value ) : '';
+    }
+
+    /**
+     * Why a name cannot be the Test Restore database, or '' when it can.
+     *
+     * The generic settings AJAX writer can store any value in a mainwp_testrestore_
+     * option, so the sandbox repeats this check before using the stored name.
+     *
+     * @param string $name Database name.
+     *
+     * @return string Plain text; escape when rendering.
+     */
+    public static function test_restore_database_error( string $name ): string {
+        if ( ! preg_match( '/^[A-Za-z0-9_]{1,64}$/D', $name ) ) {
+            return __( 'Use only letters, numbers and underscores, up to 64 characters.', 'mainwp' );
+        }
+        if ( defined( 'DB_NAME' ) && 0 === strcasecmp( $name, (string) DB_NAME ) ) {
+            return __( 'This is the Dashboard database. Enter a separate, empty database.', 'mainwp' );
+        }
+        return '';
     }
 
     /**
@@ -625,6 +663,15 @@ class MainWP_Backup_Settings { // phpcs:ignore Generic.Classes.OpeningBraceSameL
                         );
                     }
                 }
+                $test_restore_database = null;
+                if ( isset( $_POST['mainwp_options_testRestoreDatabase'] ) && is_string( $_POST['mainwp_options_testRestoreDatabase'] ) ) {
+                    // Validated as an identifier rather than sanitized: stripping characters could save a different database name.
+                    $test_restore_database = trim( wp_unslash( $_POST['mainwp_options_testRestoreDatabase'] ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- the identifier check below refuses anything but letters, digits and underscores.
+                    $database_error        = '' === $test_restore_database ? '' : self::test_restore_database_error( $test_restore_database );
+                    if ( '' !== $database_error ) {
+                        self::$count_errors['mainwp_options_testRestoreDatabase'] = $database_error;
+                    }
+                }
                 if ( ! empty( self::$count_errors ) ) {
                     return false;
                 }
@@ -651,6 +698,9 @@ class MainWP_Backup_Settings { // phpcs:ignore Generic.Classes.OpeningBraceSameL
                 }
                 if ( null !== $start_offset ) {
                     MainWP_Utility::update_option( 'mainwp_backup_start_offset_minutes', $start_offset );
+                }
+                if ( null !== $test_restore_database ) {
+                    MainWP_Utility::update_option( self::TEST_RESTORE_DATABASE_OPTION, $test_restore_database );
                 }
                 MainWP_Utility::update_option( 'mainwp_maximumFileDescriptorsAuto', ( ! isset( $_POST['mainwp_maximumFileDescriptorsAuto'] ) ? 0 : 1 ) );
                 MainWP_Utility::update_option( 'mainwp_archiveFormat', ( isset( $_POST['mainwp_archiveFormat'] ) ? sanitize_text_field( wp_unslash( $_POST['mainwp_archiveFormat'] ) ) : '' ) );

@@ -524,6 +524,11 @@ class MainWP_Abilities_Updates { //phpcs:ignore -- NOSONAR - multi methods.
         return array(
             'type'                 => array( 'object', 'null' ),
             'properties'           => array(
+                'connected'           => array(
+                    'type'        => 'boolean',
+                    'default'     => false,
+                    'description' => __( 'Only include sites without stored sync errors.', 'mainwp' ),
+                ),
                 'site_ids_or_domains' => array(
                     'type'        => 'array',
                     'description' => __( 'Filter to specific sites. Empty array means all sites.', 'mainwp' ),
@@ -552,7 +557,7 @@ class MainWP_Abilities_Updates { //phpcs:ignore -- NOSONAR - multi methods.
                     'description' => __( 'Items per page.', 'mainwp' ),
                     'default'     => 50,
                     'minimum'     => 1,
-                    'maximum'     => 200,
+                    'maximum'     => 1000,
                 ),
             ),
             'additionalProperties' => false,
@@ -2271,6 +2276,7 @@ class MainWP_Abilities_Updates { //phpcs:ignore -- NOSONAR - multi methods.
                         'is_ignoreCoreUpdates',
                         'is_ignorePluginUpdates',
                         'is_ignoreThemeUpdates',
+                        'sync_errors',
                     ),
                 )
             );
@@ -2284,6 +2290,10 @@ class MainWP_Abilities_Updates { //phpcs:ignore -- NOSONAR - multi methods.
             if ( 'all' !== $allowed ) {
                 $sites = array_intersect_key( $sites, array_flip( $allowed ) );
             }
+        }
+
+        if ( rest_sanitize_boolean( $input['connected'] ?? false ) ) {
+            $sites = array_filter( $sites, static fn( $site ) => '' === (string) $site->sync_errors );
         }
 
         // Get global ignored lists.
@@ -2372,6 +2382,9 @@ class MainWP_Abilities_Updates { //phpcs:ignore -- NOSONAR - multi methods.
             }
             if ( ! empty( $input['types'] ) ) {
                 $filters_applied[] = 'types';
+            }
+            if ( rest_sanitize_boolean( $input['connected'] ?? false ) ) {
+                $filters_applied[] = 'connected';
             }
 
             if ( ! empty( $filters_applied ) ) {

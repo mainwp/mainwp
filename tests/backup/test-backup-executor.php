@@ -816,6 +816,48 @@ class MainWP_Backup_Executor_Test extends MainWP_Abilities_Test_Case { // phpcs:
 		);
 	}
 
+	/** A scheduled pull for a large Child archive must start with a bounded GET. */
+	public function test_scheduled_full_backup_starts_with_a_bounded_range() {
+		list( $site_id, $task ) = $this->site_and_task( array( 'schedule' => 'daily' ) );
+		$child_task_id          = 'large-archive-' . $site_id;
+		$this->give_site_real_privkey( $site_id );
+		$this->seed_progress( $task->id, $site_id, array( 'child_backup_task_id' => $child_task_id ) );
+		$this->mock_child_action(
+			'backup_task_run',
+			array(
+				'task_id' => $child_task_id,
+				'phase'   => 'completed',
+				'file'    => 'backup.zip',
+				'size'    => 1073741825,
+			)
+		);
+
+		$log     = 'mainwp-ranges-' . bin2hex( random_bytes( 6 ) );
+		$path    = sys_get_temp_dir() . '/' . $log;
+		$start   = new \ReflectionMethod( MainWP_Backup_Test_Case::class, 'start_fixture_server' );
+		$stop    = new \ReflectionMethod( MainWP_Backup_Test_Case::class, 'stop_fixture_server' );
+		$fixture = new \ReflectionMethod( MainWP_Backup_Test_Case::class, 'fixture_url' );
+		$options = static function ( $options ) use ( $fixture, $log ) {
+			// Return an error after recording the GET so the fixture sends no archive bytes.
+			$options[ CURLOPT_URL ]   = $fixture->invoke( null, '/bounded?fault=500&log=' . $log );
+			$options[ CURLOPT_PROXY ] = '';
+			return $options;
+		};
+		$start->invoke( null );
+		add_filter( 'mainwp_download_to_file_curl_options', $options );
+		try {
+			MainWP_Backup_Executor::backup_site( $site_id, $task, 'backups' );
+
+			$requests = is_file( $path ) ? file( $path, FILE_IGNORE_NEW_LINES ) : array();
+			$ranges   = array_map( static fn( $request ) => explode( '|', $request )[1], $requests );
+			$this->assertSame( array( 'bytes=0-1073741823' ), $ranges, 'The archive pull must send one bounded GET before yielding on the fixture error.' );
+		} finally {
+			remove_filter( 'mainwp_download_to_file_curl_options', $options );
+			$stop->invoke( null );
+			wp_delete_file( $path );
+		}
+	}
+
 	/**
 	 * Failed full downloads retain the HTTP status and consume one retry.
 	 */

@@ -12,8 +12,10 @@
 
 namespace MainWP\Dashboard\Tests;
 
+use MainWP\Dashboard\MainWP_Backup_Diagnostics;
 use MainWP\Dashboard\MainWP_Backup_Error_Codes;
 use MainWP\Dashboard\MainWP_Connect;
+use MainWP\Dashboard\MainWP_DB;
 use MainWP\Dashboard\MainWP_Exception;
 
 // phpcs:disable WordPress.WP.AlternativeFunctions -- direct file IO in tests.
@@ -22,6 +24,243 @@ use MainWP\Dashboard\MainWP_Exception;
  * Class MainWP_Download_To_File_Test
  */
 class MainWP_Download_To_File_Test extends MainWP_Backup_Test_Case {
+
+	/**
+	 * A Child error page can contain credentials even when its headers are safe.
+	 *
+	 * @return void
+	 */
+	public function test_diagnostic_error_body_stays_out_of_capture_and_export() {
+		update_option( MainWP_Backup_Diagnostics::OPTION_ENABLED, '1' );
+		$user_id = self::factory()->user->create( array( 'role' => 'administrator' ) );
+		wp_set_current_user( $user_id );
+		$url     = static::fixture_url( '/diagnostic-413?dltoken=secret-query-value' );
+		$site_id = MainWP_DB::instance()->add_website(
+			$user_id,
+			'Diagnostics fixture',
+			static::fixture_url( '/' ),
+			'admin',
+			'',
+			'',
+			array(
+				'http_user' => '',
+				'http_pass' => '',
+			)
+		);
+		$this->assertIsInt( $site_id );
+		$website = (object) array(
+			'id'  => $site_id,
+			'url' => static::fixture_url( '/' ),
+		);
+		$encoded = base64_encode( 'user:pass' );
+		$body    = 'Authorization: Basic ' . $encoded;
+		$this->with_diagnostics_directory(
+			function ( $recorder, $dir ) use ( $encoded, $body, $url, $website ) {
+				$attempts = array();
+				$capture  = static function ( $payload ) use ( &$attempts ) {
+					$attempts[] = $payload;
+				};
+				$record   = array( $recorder, 'on_poll' );
+				add_action( 'mainwp_backup_diag_poll', $capture );
+				add_action( 'mainwp_backup_diag_poll', $record, 10, 3 );
+				try {
+					try {
+						MainWP_Connect::download_to_file( $url, $this->temp_download_path(), 4096, 'secret-user', 'secret-password', $website );
+						$this->fail( 'Expected HTTP 413.' );
+					} catch ( MainWP_Exception $error ) {
+						$this->assertSame( MainWP_Backup_Error_Codes::ERR_DOWNLOAD_TOO_LARGE, $error->get_message_error_code() );
+					}
+				} finally {
+					remove_action( 'mainwp_backup_diag_poll', $record );
+					remove_action( 'mainwp_backup_diag_poll', $capture );
+				}
+
+				$this->assertCount( 1, $attempts );
+				$files = glob( $dir . '/*.jsonl' );
+				$this->assertCount( 1, $files );
+				$stored   = file_get_contents( $files[0] );
+				$exported = $this->diagnostics_export_text( $recorder );
+				$this->assertStringContainsString( 'content_length', $exported );
+				$this->assertStringContainsString( 'segmentation_reason', $exported );
+				foreach ( array( $stored, $exported ) as $text ) {
+					$this->assertStringNotContainsString( $body, $text );
+					$this->assertStringNotContainsString( $encoded, $text );
+					$this->assertStringNotContainsString( 'error_body_sample', $text );
+				}
+				$attempt = $attempts[0];
+				$this->assertArrayNotHasKey( 'error_body_sample', $attempt );
+				$this->assertSame( 413, $attempt['http_status'] );
+				$this->assertSame( strlen( $body ), $attempt['content_length'] );
+				$this->assertSame( 4096, $attempt['expected_size'] );
+				$this->assertSame( 'no_renewal_callback', $attempt['segmentation_reason'] );
+				$this->assertSame( '', $attempt['outgoing_range'] );
+				$this->assertStringNotContainsString( 'secret-', wp_json_encode( $attempts ) );
+			}
+		);
+	}
+
+	/** A support bundle can include rows written by an earlier version. */
+	public function test_diagnostic_export_omits_legacy_error_samples() {
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
+		$this->with_diagnostics_directory(
+			function ( $recorder, $dir ) {
+				$encoded = base64_encode( 'user:pass' );
+				$body    = 'Authorization: Basic ' . $encoded;
+				file_put_contents(
+					$dir . '/legacy.jsonl',
+					wp_json_encode(
+						array(
+							'run_key' => '_global',
+							'kind'    => 'poll',
+							'site_id' => 0,
+							'task_id' => 0,
+							'payload' => array(
+								'op'                => 'download',
+								'http_status'       => 413,
+								'error_body_sample' => $body,
+							),
+						)
+					) . "\n"
+				);
+				$exported = $this->diagnostics_export_text( $recorder );
+				$this->assertStringContainsString( 'http_status', $exported );
+				$this->assertStringNotContainsString( $body, $exported );
+				$this->assertStringNotContainsString( $encoded, $exported );
+				$this->assertStringNotContainsString( 'error_body_sample', $exported );
+			}
+		);
+	}
+
+	/**
+	 * Isolate files so the export contains only the test's events.
+	 *
+	 * @param callable $callback Test using the recorder and its temporary directory.
+	 */
+	private function with_diagnostics_directory( callable $callback ): void {
+		$directory = $this->temp_download_path();
+		$this->assertTrue( mkdir( $directory ) );
+		$filter = static fn() => $directory;
+		add_filter( 'mainwp_backup_diagnostics_dir', $filter );
+		try {
+			$callback( MainWP_Backup_Diagnostics::instance(), $directory );
+		} finally {
+			remove_filter( 'mainwp_backup_diagnostics_dir', $filter );
+			foreach ( glob( $directory . '/*' ) as $file ) {
+				unlink( $file );
+			}
+			rmdir( $directory );
+		}
+	}
+
+	/**
+	 * Read ZIP contents so compression cannot hide leaked text from the assertions.
+	 *
+	 * @param MainWP_Backup_Diagnostics $recorder Diagnostics exporter.
+	 * @return string Bundle contents.
+	 */
+	private function diagnostics_export_text( MainWP_Backup_Diagnostics $recorder ): string {
+		$bundle = $recorder->export_bundle();
+		$this->assertFileExists( $bundle );
+		if ( ! str_ends_with( $bundle, '.zip' ) ) {
+			return file_get_contents( $bundle );
+		}
+		$zip = new \ZipArchive();
+		$this->assertTrue( $zip->open( $bundle ) );
+		try {
+			$text = '';
+			for ( $entry = 0; $entry < $zip->numFiles; ++$entry ) {
+				$text .= $zip->getFromIndex( $entry );
+			}
+			return $text;
+		} finally {
+			$zip->close();
+		}
+	}
+
+	/**
+	 * Bounded transfers explain both the request and response window.
+	 *
+	 * @return void
+	 */
+	public function test_diagnostic_bounded_parts_record_ranges_and_lengths() {
+		update_option( 'mainwp_backup_diagnostics_enabled', '1' );
+		$attempts = array();
+		$record   = static function ( $payload ) use ( &$attempts ) {
+			$attempts[] = $payload;
+		};
+		$segment  = static function () {
+			return 4096;
+		};
+		$url      = static::fixture_url( '/bounded?size=10000&dltoken=secret-query-value' );
+		add_action( 'mainwp_backup_diag_poll', $record );
+		add_filter( 'mainwp_download_to_file_segment_bytes', $segment );
+		try {
+			MainWP_Connect::download_to_file(
+				$url,
+				$this->temp_download_path(),
+				'10000',
+				null,
+				null,
+				null,
+				static function () use ( $url ) {
+					return $url;
+				}
+			);
+		} finally {
+			remove_action( 'mainwp_backup_diag_poll', $record );
+			remove_filter( 'mainwp_download_to_file_segment_bytes', $segment );
+		}
+		$this->assertSame( array( 'bytes=0-4095', 'bytes=4096-8191', 'bytes=8192-9999' ), array_column( $attempts, 'outgoing_range' ) );
+		$this->assertSame( array( 4096, 4096, 1808 ), array_column( $attempts, 'content_length' ) );
+		$this->assertSame( array( 10000, 10000, 10000 ), array_column( $attempts, 'content_range_total' ) );
+		$this->assertSame( 4096, $attempts[0]['segment_bytes'] );
+		$this->assertSame( 'bounded_range', $attempts[0]['segmentation_reason'] );
+		$this->assertNotEmpty( $attempts[0]['caller_path'] );
+		foreach ( $attempts[0]['caller_path'] as $frame ) {
+			// Only code-defined class and method names, never arguments, paths or response text.
+			$this->assertMatchesRegularExpression( '/^MainWP\\\\Dashboard\\\\MainWP_\w+::\w+$/', $frame );
+		}
+		$this->assertArrayNotHasKey( 'bounded_range_code_present', $attempts[0] );
+		$this->assertArrayNotHasKey( 'diagnostic_build', $attempts[0] );
+		$this->assertStringNotContainsString( 'secret-', json_encode( $attempts ) );
+	}
+
+	/**
+	 * Recording failures cannot interrupt a successful archive transfer.
+	 *
+	 * @return void
+	 */
+	public function test_diagnostic_listener_failure_does_not_change_download() {
+		update_option( 'mainwp_backup_diagnostics_enabled', '1' );
+		$file = $this->temp_download_path();
+		$fail = static function () {
+			throw new \RuntimeException( 'diagnostic listener failed' );
+		};
+		add_action( 'mainwp_backup_diag_poll', $fail );
+		try {
+			MainWP_Connect::download_to_file( static::fixture_url( '/200?size=4096' ), $file, 4096 );
+		} finally {
+			remove_action( 'mainwp_backup_diag_poll', $fail );
+		}
+		$this->assertSame( static::fixture_content( 4096 ), file_get_contents( $file ) );
+	}
+
+	/** Redirect statuses are enough to identify which hop failed. */
+	public function test_diagnostic_redirect_hops_record_status_only() {
+		update_option( 'mainwp_backup_diagnostics_enabled', '1' );
+		$attempt = array();
+		$record  = static function ( $payload ) use ( &$attempt ) {
+			$attempt = $payload;
+		};
+		add_action( 'mainwp_backup_diag_poll', $record );
+		try {
+			MainWP_Connect::download_to_file( static::fixture_url( '/redirect-same-host?size=4096&dltoken=secret-redirect-value' ), $this->temp_download_path(), 4096 );
+		} finally {
+			remove_action( 'mainwp_backup_diag_poll', $record );
+		}
+		$this->assertSame( array( array( 'status' => 302 ), array( 'status' => 200 ) ), $attempt['response_hops'] );
+		$this->assertStringNotContainsString( 'secret-', json_encode( $attempt ) );
+	}
 
 	/**
 	 * Record each interrupted transfer and its resumed response.
@@ -442,6 +681,11 @@ class MainWP_Download_To_File_Test extends MainWP_Backup_Test_Case {
 			$this->fail( 'Expected stall exception.' );
 		} catch ( MainWP_Exception $e ) {
 			$this->assertSame( 'mainwp_backup_stalled', $e->get_message_error_code() );
+			$this->assertStringContainsString( 'download stopped because the transfer was too slow', $e->getMessage() );
+			$this->assertStringNotContainsString( 'invalid status', $e->getMessage() );
+			$context = \MainWP\Dashboard\MainWP_Backup_Run_History::error_context( $e );
+			$this->assertSame( $e->getMessage(), $context['extra'] );
+			$this->assertStringNotContainsString( 'cURL error', $context['extra'] );
 		}
 	}
 

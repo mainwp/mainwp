@@ -288,7 +288,10 @@ class MainWP_System_View { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.
         mainwp_add_translation( $mainwpTranslations, 'Please select websites or groups to add a backup task.', esc_html__( 'Please select websites or groups to add a backup task.', 'mainwp' ) );
         mainwp_add_translation( $mainwpTranslations, 'Adding the task...', esc_html__( 'Adding the task...', 'mainwp' ) );
         mainwp_add_translation( $mainwpTranslations, 'Please select websites or groups.', esc_html__( 'Please select websites or groups.', 'mainwp' ) );
-        mainwp_add_translation( $mainwpTranslations, 'Removing the task...', esc_html__( 'Removing the task...', 'mainwp' ) );
+        mainwp_add_translation( $mainwpTranslations, 'Removing the task. A task with many snapshots can take several minutes.', esc_html__( 'Removing the task. A task with many snapshots can take several minutes.', 'mainwp' ) );
+        mainwp_add_translation( $mainwpTranslations, 'Type', esc_html__( 'Type', 'mainwp' ) );
+        mainwp_add_translation( $mainwpTranslations, 'Created', esc_html__( 'Created', 'mainwp' ) );
+        mainwp_add_translation( $mainwpTranslations, 'Cloud copies', esc_html__( 'Cloud copies', 'mainwp' ) );
         mainwp_add_translation( $mainwpTranslations, 'The task has been removed.', esc_html__( 'The task has been removed.', 'mainwp' ) );
         mainwp_add_translation( $mainwpTranslations, 'An undefined error occurred.', esc_html__( 'An undefined error occurred.', 'mainwp' ) );
         mainwp_add_translation( $mainwpTranslations, 'Resuming the task...', esc_html__( 'Resuming the task...', 'mainwp' ) );

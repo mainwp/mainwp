@@ -81,6 +81,14 @@ class MainWP_Backup_TestRestore_Scheduler { // phpcs:ignore Generic.Classes.Open
     private static $instance = null;
 
     /**
+     * Cleanup failure the capability probe found this tick, or ''. Saved on each claimed snapshot
+     * before its download so the user sees what to do even if the run then times out.
+     *
+     * @var string
+     */
+    protected $cleanup_reason = '';
+
+    /**
      * Get the singleton instance.
      *
      * @return MainWP_Backup_TestRestore_Scheduler
@@ -134,6 +142,23 @@ class MainWP_Backup_TestRestore_Scheduler { // phpcs:ignore Generic.Classes.Open
                 continue; // Another tick already claimed it.
             }
 
+            // Saved before the download: a slow one can use up the tick and would otherwise leave only a timeout.
+            if ( '' !== $this->cleanup_reason ) {
+                try {
+                    $snapshots->set_test_restore_result(
+                        $snapshot_id,
+                        MainWP_Backup_TestRestore_Driver::STATE_FAIL,
+                        $now,
+                        array(
+                            'error'      => $this->cleanup_reason,
+                            'error_code' => MainWP_Backup_TestRestore_Driver::ERR_CLEANUP_FAILED,
+                        )
+                    );
+                } catch ( MainWP_Exception $e ) {
+                    MainWP_Logger::instance()->warning( 'Test restore result could not be saved for snapshot ' . $snapshot_id . ': ' . $e->get_message_error_code() );
+                }
+            }
+
             $result = $this->verify( $snapshot_id, $deadline );
             if ( MainWP_Backup_TestRestore_Driver::ERR_DEFERRED === ( $result['error_code'] ?? '' ) ) {
                 // Undo only this tick's claim; preserve the earlier outcome.
@@ -146,7 +171,7 @@ class MainWP_Backup_TestRestore_Scheduler { // phpcs:ignore Generic.Classes.Open
                 }
                 continue;
             }
-            if ( isset( $result['error_code'] )
+            if ( '' === $this->cleanup_reason && isset( $result['error_code'] )
                 && in_array( $result['error_code'], array( MainWP_Backup_TestRestore_Driver::ERR_UNRESOLVABLE, MainWP_Backup_TestRestore_Driver::ERR_DEADLINE_EXCEEDED ), true ) ) {
                 // The driver reports an unresolvable chain, or a tick budget that
                 // ran out before the sandbox could apply the plan, without
@@ -177,15 +202,25 @@ class MainWP_Backup_TestRestore_Scheduler { // phpcs:ignore Generic.Classes.Open
      * @return bool
      */
     protected function ensure_capable( int $now ): bool {
-        $cached = get_option( self::CAPABILITY_OPTION );
+        $this->cleanup_reason = '';
+        $cached               = get_option( self::CAPABILITY_OPTION );
+        $database             = MainWP_Backup_Settings::get_test_restore_database();
         if ( is_array( $cached ) && isset( $cached['checked_at'] )
-            && ( $now - (int) $cached['checked_at'] ) < self::CAPABILITY_TTL ) {
+            && ( $now - (int) $cached['checked_at'] ) < self::CAPABILITY_TTL
+            && ( $cached['database'] ?? '' ) === $database ) {
             return ! empty( $cached['capable'] );
         }
 
         $probe = MainWP_Backup_TestRestore_Sandbox::probe_capability();
-        if ( MainWP_Backup_Error_Codes::ERR_PRIVATE_ROOT_UNAVAILABLE === ( $probe['error_code'] ?? '' ) ) {
+        // A busy Test Restore database says nothing about the host; probe again next tick.
+        if ( in_array( $probe['error_code'] ?? '', array( MainWP_Backup_Error_Codes::ERR_PRIVATE_ROOT_UNAVAILABLE, MainWP_Backup_TestRestore_Driver::ERR_DEFERRED ), true ) ) {
             return false;
+        }
+        // Tables an earlier run left behind are not a host limit: let the run go ahead uncached, so it records the
+        // cleanup failure on the snapshot and every run retries the cleanup.
+        if ( MainWP_Backup_TestRestore_Driver::ERR_CLEANUP_FAILED === ( $probe['error_code'] ?? '' ) ) {
+            $this->cleanup_reason = isset( $probe['reason'] ) ? (string) $probe['reason'] : '';
+            return true;
         }
         update_option(
             self::CAPABILITY_OPTION,
@@ -193,6 +228,7 @@ class MainWP_Backup_TestRestore_Scheduler { // phpcs:ignore Generic.Classes.Open
                 'capable'    => ! empty( $probe['capable'] ),
                 'reason'     => isset( $probe['reason'] ) ? (string) $probe['reason'] : '',
                 'checked_at' => $now,
+                'database'   => $database,
             ),
             false
         );
@@ -210,6 +246,10 @@ class MainWP_Backup_TestRestore_Scheduler { // phpcs:ignore Generic.Classes.Open
     public function get_capability_notice(): string {
         $cached = get_option( self::CAPABILITY_OPTION );
         if ( ! is_array( $cached ) || ! isset( $cached['capable'] ) || $cached['capable'] ) {
+            return '';
+        }
+        // A probe of a different Test Restore database says nothing about the current one.
+        if ( ( $cached['database'] ?? '' ) !== MainWP_Backup_Settings::get_test_restore_database() ) {
             return '';
         }
 

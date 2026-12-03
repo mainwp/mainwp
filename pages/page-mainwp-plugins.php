@@ -1263,12 +1263,17 @@ class MainWP_Plugins { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Cont
             $trustedPlugins = array();
         }
 
-        $updateWebsites = array();
+        $updateWebsites  = array();
+        $pluginsWebsites = array();
 
         foreach ( $sites as $site_id => $info ) {
 
             $plugin_upgrades = array();
             $website         = MainWP_DB::instance()->get_website_by_id( $site_id, false, array( 'rollback_updates_data', 'site_info' ) );
+
+            if ( $website && ! empty( $website->plugins ) ) {
+                $pluginsWebsites[ $site_id ] = json_decode( $website->plugins, 1 );
+            }
 
             if ( $website && ! $website->is_ignorePluginUpdates ) {
                 $plugin_upgrades        = json_decode( $website->plugin_upgrades, true );
@@ -1435,8 +1440,8 @@ class MainWP_Plugins { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Cont
 
                             $el_id_ite_1 = $item_id;
 
-                            $compatible_php = isset( $plugin_upgrade['wp_compatible'] ) ? $plugin_upgrade['wp_compatible'] : true;
-                            $compatible_wp  = isset( $plugin_upgrade['php_compatible'] ) ? $plugin_upgrade['php_compatible'] : true;
+                            $compatible_php = is_array( $plugin ) && isset( $plugin['installed_php_compatible'] ) ? $plugin['installed_php_compatible'] : true;
+                            $compatible_wp  = is_array( $plugin ) && isset( $plugin['installed_wp_compatible'] ) ? $plugin['installed_wp_compatible'] : true;
 
                             ?>
                             <div class="ui very compact stackable grid mainwp-manage-plugin-item-website" plugin-slug="<?php echo esc_attr( rawurlencode( $plugin_slug ) ); ?>" plugin-name="<?php echo esc_html( $plugin_title ); ?>" site-id="<?php echo intval( $site_id ); ?>" site-name="<?php echo esc_attr( $site_name ); ?>" site-url="<?php echo esc_attr( $site_url ); ?>" tz-info="<?php echo esc_attr( $offs_info ); ?>"  id="<?php echo esc_attr( $el_id_ite_1 ); ?>">
@@ -1770,8 +1775,10 @@ class MainWP_Plugins { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Cont
 
                                 $el_id_ite_2 = $item_id;
 
-                                $compatible_php = isset( $upgradeInfo['wp_compatible'] ) ? $upgradeInfo['wp_compatible'] : true;
-                                $compatible_wp  = isset( $upgradeInfo['php_compatible'] ) ? $upgradeInfo['php_compatible'] : true;
+                                $pluginInfo = ! empty( $sitePlugins[ $site_id ][ $slug_ver ] ) && is_array( $sitePlugins[ $site_id ][ $slug_ver ] ) ? $sitePlugins[ $site_id ][ $slug_ver ] : array();
+
+                                $compatible_php = isset( $pluginInfo['installed_php_compatible'] ) ? $pluginInfo['installed_php_compatible'] : true;
+                                $compatible_wp  = isset( $pluginInfo['installed_wp_compatible'] ) ? $pluginInfo['installed_wp_compatible'] : true;
 
                                 ?>
                             <div class="ui stackable grid very compact mainwp-manage-plugin-item-website" plugin-slug="<?php echo esc_attr( rawurlencode( $plugin_slug ) ); ?>" plugin-name="<?php echo esc_html( wp_strip_all_tags( $pluginsName[ $slug_ver ] ) ); ?>" site-id="<?php echo intval( $site_id ); ?>" site-name="<?php echo esc_attr( $site_name ); ?>" site-url="<?php echo esc_attr( $site_url ); ?>" tz-info="<?php echo esc_attr( $offs_info ); ?>" id="<?php echo esc_html( $el_id_ite_2 ); ?>">
@@ -1923,7 +1930,35 @@ class MainWP_Plugins { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Cont
     public static function render_incompatible_active( $compatible_php, $compatible_wp, $echo_content = true ) {
         $msg = MainWP_Updates_Per_Item::get_incompatible_message( $compatible_php, $compatible_wp );
         if ( ! empty( $msg ) ) {
-            $html = '<span class="ui button basic disabled" data-tooltip="' . esc_attr( $msg ) . '" data-position="left center" data-inverted="">' . esc_html__( 'Cannot Activate', 'mainwp' ) . '</span>';
+            $reason_id = 'mainwp-activation-compatibility-' . wp_generate_uuid4();
+            $html      = sprintf(
+                '<button type="button" class="ui basic disabled button mainwp-incompatible-activation" aria-disabled="true" aria-describedby="%1$s">%2$s</button><span id="%1$s" class="ui inverted popup mainwp-activation-compatibility-tooltip" role="tooltip">%3$s</span>',
+                esc_attr( $reason_id ),
+                esc_html__( 'Cannot Activate', 'mainwp' ),
+                esc_html( $msg )
+            );
+            if ( $echo_content ) {
+                echo $html; //phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+            } else {
+                return $html;
+            }
+        }
+        return '';
+    }
+
+    /**
+     * Render the incompatible plugin update notice.
+     *
+     * @param bool $compatible_php Whether the new plugin version is compatible with the current PHP version.
+     * @param bool $compatible_wp  Whether the new plugin version is compatible with the current WordPress version.
+     * @param bool $echo_content   Whether to echo the HTML or return it.
+     *
+     * @return string HTML content when not echoing, or an empty string otherwise.
+     */
+    public static function render_incompatible_update( $compatible_php, $compatible_wp, $echo_content = true ) {
+        $msg = MainWP_Updates_Per_Item::get_incompatible_update_message( $compatible_php, $compatible_wp );
+        if ( ! empty( $msg ) ) {
+            $html = '<span class="ui button basic disabled" data-tooltip="' . esc_attr( $msg ) . '" data-position="left center" data-inverted="">' . esc_html__( 'Cannot Update', 'mainwp' ) . '</span>';
             if ( $echo_content ) {
                 echo $html; //phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
             } else {
@@ -2222,7 +2257,7 @@ class MainWP_Plugins { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.Cont
                     <?php if ( MainWP_Utility::show_mainwp_message( 'notice', 'mainwp-disable-auto-updates-info-message' ) ) : ?>
                         <div class="ui message">
                             <i class="close icon mainwp-notice-dismiss" notice-id="mainwp-disable-auto-updates-info-message"></i>
-                            <div><em data-emoji=":bulb:" class="small"></em> 
+                            <div><em data-emoji=":bulb:" class="small"></em>
                             <?php
                             // translators: 1: Opening anchor tag. 2: Closing anchor tag.
                             printf( esc_html__( 'Tip: Check out %1$show to disable the WordPress built in auto-updates feature%2$s.', 'mainwp' ), '<a href="https://mainwp.com/how-to-disable-automatic-plugin-and-theme-updates-on-your-child-sites/" target="_blank">', '</a>' ); // NOSONAR - noopener - open safe.

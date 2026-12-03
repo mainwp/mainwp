@@ -2346,3 +2346,10 @@ body.mainwp-ui.mainwp-custom-theme,
   --mainwp-secondary-border-color: var(--mainwp-border);
   --mainwp-assistant-header-background: #446200;
 }
+
+.mainwp-ui.mainwp-custom-theme .ui.popup.mainwp-activation-compatibility-tooltip {
+  background: var(--mainwp-element-background-secondary) !important;
+  border: 1px solid var(--mainwp-element-background-secondary) !important;
+  color: var(--mainwp-text) !important;
+  box-shadow: none !important;
+}

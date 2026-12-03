@@ -86,6 +86,15 @@ class MainWP_Rest_Updates_Controller extends MainWP_REST_Controller{ //phpcs:ign
                     'methods'             => WP_REST_Server::READABLE,
                     'callback'            => array( $this, 'get_items' ),
                     'permission_callback' => array( $this, 'get_rest_permissions_check' ),
+                    'args'                => array(
+                        'connected' => array(
+                            'type'              => 'boolean',
+                            'default'           => false,
+                            'description'       => __( 'Only include sites without stored sync errors.', 'mainwp' ),
+                            'sanitize_callback' => 'rest_parse_request_arg',
+                            'validate_callback' => 'rest_validate_request_arg',
+                        ),
+                    ),
                 ),
             )
         );
@@ -290,11 +299,7 @@ class MainWP_Rest_Updates_Controller extends MainWP_REST_Controller{ //phpcs:ign
         $ability = function_exists( 'wp_get_ability' ) ? wp_get_ability( 'mainwp/list-updates-v1' ) : null;
 
         if ( null !== $ability ) {
-            // Build ability input from REST parameters.
-            // Note: For backward compatibility, we do NOT paginate here. The legacy path
-            // returns ALL updates (no page/per_page constraints), so we omit pagination
-            // to maintain consistent behavior. Callers who need paginated results should
-            // use the ability directly with explicit page/per_page values.
+            // REST returns the complete list; other ability callers retain pagination.
 
             // Determine site IDs to include.
             // The ability uses site_ids_or_domains (array of IDs or domains).
@@ -308,28 +313,44 @@ class MainWP_Rest_Updates_Controller extends MainWP_REST_Controller{ //phpcs:ign
             $ability_input = array(
                 'site_ids_or_domains' => $site_ids,
                 'types'               => $ability_types,
+                'per_page'            => 1000,
+                'page'                => 1,
             );
 
-            $result = $ability->execute( $ability_input );
-
-            if ( is_wp_error( $result ) ) {
-                $error_data = $result->get_error_data();
-                $status     = isset( $error_data['status'] ) ? $error_data['status'] : 500;
-                return new WP_Error( $result->get_error_code(), $result->get_error_message(), array( 'status' => $status ) );
+            if ( true === $request->get_param( 'connected' ) ) {
+                $ability_input['connected'] = true;
             }
 
-            // Re-apply exclude filter for backward compatibility.
-            // The ability doesn't support this parameter, so we filter post-fetch.
-            // This matches the pattern used in the Sites controller.
-            $updates = isset( $result['updates'] ) ? $result['updates'] : array();
-            if ( ! empty( $exclud ) && ! empty( $updates ) ) {
-                foreach ( $exclud as $excluded_id ) {
-                    unset( $updates[ $excluded_id ] );
+            $updates = array();
+            do {
+                $result = $ability->execute( $ability_input );
+
+                if ( is_wp_error( $result ) ) {
+                    $error_data = $result->get_error_data();
+                    $status     = isset( $error_data['status'] ) ? $error_data['status'] : 500;
+                    return new WP_Error( $result->get_error_code(), $result->get_error_message(), array( 'status' => $status ) );
                 }
+
+                $page_updates = isset( $result['updates'] ) ? $result['updates'] : array();
+                $updates      = array_merge( $updates, $page_updates );
+                $received     = count( $updates );
+                ++$ability_input['page'];
+            } while ( ! empty( $page_updates ) && isset( $result['total'] ) && $received < (int) $result['total'] );
+
+            // The ability doesn't support exclude, so filter the collected rows.
+            if ( ! empty( $exclud ) && ! empty( $updates ) ) {
+                $updates = array_values(
+                    array_filter(
+                        $updates,
+                        static function ( $update ) use ( $exclud ) {
+                            return ! in_array( (int) $update['site_id'], $exclud, true );
+                        }
+                    )
+                );
             }
 
             // Transform ability output to REST response format.
-            // Ability returns 'updates' keyed by site ID with nested type arrays.
+            // Ability returns a flat list of update rows.
             return rest_ensure_response(
                 array(
                     'success' => 1,
@@ -350,7 +371,8 @@ class MainWP_Rest_Updates_Controller extends MainWP_REST_Controller{ //phpcs:ign
         }
 
         $all_updates = array();
-        $websites    = MainWP_DB::instance()->query( MainWP_DB::instance()->get_sql_websites_for_current_user( true, null, 'wp.url', false, false, null, false, array( 'ignored_wp_upgrades', 'rollback_updates_data', 'ignored_trans_updates' ) ) );
+        $site_params = true === $request->get_param( 'connected' ) ? array( 'connected' => 'yes' ) : array();
+        $websites    = MainWP_DB::instance()->query( MainWP_DB::instance()->get_sql_websites_for_current_user( true, null, 'wp.url', false, false, null, false, array( 'ignored_wp_upgrades', 'rollback_updates_data', 'ignored_trans_updates' ), 'no', $site_params ) );
 
         if ( empty( $type ) ) {
             $type[] = 'all';

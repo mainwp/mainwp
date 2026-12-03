@@ -429,7 +429,7 @@ class MainWP_Backup_Diagnostics { // phpcs:ignore Generic.Classes.OpeningBraceSa
     }
 
     /**
-     * Keep the Child's backup directory hash out of diagnostics and support bundles.
+     * Keep private paths and legacy response samples out of support bundles.
      *
      * @param array $payload           Diagnostic payload or decoded event.
      * @param bool  $sanitize_messages Whether to sanitize string keys and values.
@@ -443,7 +443,7 @@ class MainWP_Backup_Diagnostics { // phpcs:ignore Generic.Classes.OpeningBraceSa
         }
         $redacted = array();
         foreach ( $payload as $key => $value ) {
-            if ( 'backup_dir_hash' === $key ) {
+            if ( 'backup_dir_hash' === $key || 'error_body_sample' === $key ) {
                 continue;
             }
             $child_state = $in_sub_state || 'sub_state' === $key;

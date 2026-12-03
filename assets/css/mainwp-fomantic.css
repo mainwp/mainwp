@@ -417,3 +417,21 @@
 .mainwp-ui .ui.accordion.mainwp-blank-accordion .content {
     background: none !important;
 }
+
+/* Match the unavailable Update controls while keeping activation handlers scoped. */
+.mainwp-ui .ui.disabled.button.mainwp-incompatible-activation {
+    pointer-events: auto !important;
+}
+
+.mainwp-ui .mainwp-incompatible-activation:focus-visible {
+    outline: 2px solid var(--mainwp-blue, #2185d0);
+    outline-offset: 2px;
+}
+
+.ui.popup.mainwp-activation-compatibility-tooltip {
+    min-width: 0;
+    width: max-content;
+    max-width: min(40rem, calc(100vw - 2rem));
+    white-space: normal;
+    overflow-wrap: break-word;
+}

@@ -11,7 +11,7 @@ globalThis.mainwpBackupProgressSteps = function (list, phase, percent, status, b
     ].filter(function (step) {
         return !(backupType === 'files' && step[0] === 'dumping_db') && !(backupType === 'db' && step[0] === 'archiving_files');
     });
-    const completed = status === 'completed' || phase === 'completed';
+    const completed = status === 'completed';
     const failed = status === 'failed' || phase === 'failed';
     const cancelled = status === 'cancelled';
     const knownIndex = phases.findIndex(step => step[0] === phase);
@@ -368,6 +368,7 @@ backup_download_file = function (pSiteId, type, url, file, regexfile, size, subf
         site_id: pSiteId,
         type: type,
         url: url,
+        size: size,
         local: file
     });
     backupDownloadRunning = true;
@@ -644,7 +645,7 @@ managebackups_run_now = function (el) {
                 row.error.text(errorText);
             }
             managebackups_render_task_phase(site.id, site);
-            mainwpBackupProgressSteps(row.steps, site.phase || (site.status === 'queued' ? 'queued' : ''), site.percent, site.status, site.snapshot ? site.snapshot.type : el.attr('task_type'));
+            mainwpBackupProgressSteps(row.steps, site.progress_phase || site.phase || (site.status === 'queued' ? 'queued' : ''), site.percent, site.status, site.snapshot ? site.snapshot.type : el.attr('task_type'));
             row.icon.attr('class', (site.status === 'completed' ? 'green check' : site.status === 'failed' ? 'red times' : 'green circle notched loading') + ' icon');
             if (site.status === 'completed') {
                 let label = MainWP.I18n.t('Snapshot recorded') + ' (' + (site.snapshot ? site.snapshot.type : el.attr('task_type')) + ')';
@@ -1003,6 +1004,34 @@ managebackups_remove = function (element) {
     managebackups_init();
     jQuery('#task-status-' + id).html(MainWP.I18n.t('Loading deletion preview...'));
     let previewError = MainWP.I18n.t('The deletion preview could not be loaded. Reload the page and try again.');
+    let isPreview = function (response) {
+        let strings = function (list) {
+            return Array.isArray(list) && list.every(item => typeof item === 'string');
+        };
+        return response && response.error == undefined && !response.notask && strings(response.warnings) && strings(response.summary) && Array.isArray(response.snapshots);
+    };
+    // Every value comes from task, site and destination names, so it is set as text.
+    let renderScope = function (target, response) {
+        target.empty();
+        response.summary.forEach(function (line) {
+            target.append(jQuery('<p>').text(line));
+        });
+        if (!response.snapshots.length) {
+            return;
+        }
+        let table = jQuery('<table class="ui very compact small table"><thead><tr></tr></thead><tbody></tbody></table>');
+        [MainWP.I18n.t('Site'), MainWP.I18n.t('Type'), MainWP.I18n.t('Created'), MainWP.I18n.t('Cloud copies')].forEach(function (heading) {
+            table.find('thead tr').append(jQuery('<th>').text(heading));
+        });
+        response.snapshots.forEach(function (snapshot) {
+            let row = jQuery('<tr>');
+            ['site', 'type', 'created', 'cloud'].forEach(function (key) {
+                row.append(jQuery('<td>').text(snapshot && snapshot[key] != undefined ? String(snapshot[key]) : ''));
+            });
+            table.find('tbody').append(row);
+        });
+        target.append(jQuery('<div style="max-height: 240px; overflow-y: auto;">').append(table));
+    };
     let data = mainwp_secure_data({
         action: 'mainwp_removebackup',
         id: id,
@@ -1011,7 +1040,7 @@ managebackups_remove = function (element) {
     });
     jQuery.post(ajaxurl, data, function (response) {
         jQuery('#task-status-' + id).html('');
-        if (!response || response.error != undefined || response.notask || !Array.isArray(response.warnings) || !response.warnings.every(warning => typeof warning === 'string')) {
+        if (!isPreview(response)) {
             let error = response && typeof response.error === 'string' && response.error ? response.error : previewError;
             managebackups_show_message(jQuery('<div>').text(error).html(), 'red');
             return;
@@ -1026,6 +1055,7 @@ managebackups_remove = function (element) {
         let previewRequest = 0;
         let previewReady = true;
         let currentPreviewError = previewError;
+        msg += '<div id="mainwp-backup-task-delete-scope"></div>';
         msg += '<div id="mainwp-backup-task-delete-warnings" class="ui yellow message"' + (retentionWarning ? '' : ' style="display:none"') + '>' + jQuery('<div>').text(retentionWarning).html() + '</div>';
         let confirmRemoval = function () {
             if (!previewReady) {
@@ -1034,7 +1064,7 @@ managebackups_remove = function (element) {
             }
             // Read before the modal is reused: the checkbox lives in its content.
             let deleteSnapshots = jQuery('#mainwp-backup-task-delete-snapshots').is(':checked') ? 1 : 0;
-            jQuery('#task-status-' + id).html(MainWP.I18n.t('Removing the task...'));
+            jQuery('#task-status-' + id).html(MainWP.I18n.t('Removing the task. A task with many snapshots can take several minutes.'));
             let data = mainwp_secure_data({
                 action: 'mainwp_removebackup',
                 id: id,
@@ -1081,10 +1111,13 @@ managebackups_remove = function (element) {
         });
         let previewCheckbox = jQuery('#mainwp-backup-task-delete-snapshots');
         let previewWarnings = jQuery('#mainwp-backup-task-delete-warnings');
+        let previewScope = jQuery('#mainwp-backup-task-delete-scope');
+        renderScope(previewScope, response);
         previewCheckbox.on('change', function () {
             let request = ++previewRequest;
             previewReady = false;
             currentPreviewError = previewError;
+            previewScope.empty();
             previewWarnings.text(MainWP.I18n.t('Loading deletion preview...')).toggle(true);
             let data = mainwp_secure_data({
                 action: 'mainwp_removebackup',
@@ -1096,12 +1129,13 @@ managebackups_remove = function (element) {
                 if (request !== previewRequest) {
                     return;
                 }
-                if (!response || response.error != undefined || response.notask || !Array.isArray(response.warnings) || !response.warnings.every(warning => typeof warning === 'string')) {
+                if (!isPreview(response)) {
                     currentPreviewError = response && typeof response.error === 'string' && response.error ? response.error : previewError;
                     previewWarnings.text(currentPreviewError).toggle(true);
                     return;
                 }
                 previewReady = true;
+                renderScope(previewScope, response);
                 let warning = response.warnings.join(' ');
                 previewWarnings.text(warning).toggle(!!warning);
             }, 'json').fail(function () {
@@ -1516,6 +1550,7 @@ updatesoverview_backupnow_download_file = function (pSiteId, pSiteName, type, ur
         site_id: pSiteId,
         type: type,
         url: url,
+        size: size,
         local: file
     });
     updatesoverviewBackupDownloadRunning = true;

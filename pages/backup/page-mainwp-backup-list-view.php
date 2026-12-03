@@ -579,7 +579,36 @@ class MainWP_Backup_List_View { // phpcs:ignore Generic.Classes.OpeningBraceSame
                     . '<i class="info circle icon"></i> ' . esc_html__( 'Last run notes', 'mainwp' ) . '</span>';
             }
         }
-        return $output;
+        return $output . $this->deletion_status( (int) $item->id );
+    }
+
+    /**
+     * A delete can outlast the browser request that started it, so the list
+     * reports the outcome after a reload. The empty holder is where the
+     * Delete action writes its progress.
+     *
+     * @param int $task_id Task id.
+     * @return string Deletion status markup.
+     */
+    private function deletion_status( int $task_id ): string {
+        $state  = MainWP_Manage_Backups_Handler::task_deletion_status( $task_id );
+        $output = '';
+        if ( null !== $state && 'running' === $state['status'] ) {
+            $output = '<br /><strong>' . esc_html__( 'Deleting', 'mainwp' ) . ':</strong> '
+                . sprintf(
+                    /* translators: %s: time since the deletion started, e.g. "5 mins". */
+                    esc_html__( 'Started %s ago. The task leaves this list when the deletion finishes.', 'mainwp' ),
+                    esc_html( human_time_diff( (int) $state['started'], time() ) )
+                );
+        } elseif ( null !== $state && 'stopped' === $state['status'] ) {
+            $output = '<br /><span class="ui small red label"><i class="exclamation triangle icon"></i> ' . esc_html__( 'Deletion stopped', 'mainwp' ) . '</span> '
+                // The stopped request can keep its sites reserved for up to ten minutes, so an immediate retry would fail.
+                . esc_html__( 'The deletion stopped before it finished. Some snapshots may already be deleted. Wait 10 minutes, then delete the task again to finish.', 'mainwp' );
+        } elseif ( null !== $state ) {
+            $output = '<br /><span class="ui small red label"><i class="exclamation triangle icon"></i> ' . esc_html__( 'Deletion failed', 'mainwp' ) . '</span> '
+                . esc_html( wp_specialchars_decode( (string) ( $state['message'] ?? '' ), ENT_QUOTES ) );
+        }
+        return $output . '<div class="ui small text" id="task-status-' . $task_id . '"></div>';
     }
 
     /**

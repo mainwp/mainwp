@@ -396,7 +396,7 @@ class MainWP_Backup_Error_Codes { // phpcs:ignore Generic.Classes.OpeningBraceSa
             self::ERR_RUN_CANCELLED                 => esc_html__( 'The backup run was cancelled before it completed.', 'mainwp' ),
             self::ERR_RUN_RESET                     => esc_html__( 'The backup run was reset before it completed.', 'mainwp' ),
             self::ERR_RUN_INCOMPLETE                => esc_html__( 'The backup run closed without a confirmed result for this site.', 'mainwp' ),
-            self::ERR_STALLED                       => esc_html__( 'Backup stopped responding after receiving an invalid status from the child site. Check the child site error log for details.', 'mainwp' ),
+            self::ERR_STALLED                       => esc_html__( 'Backup stopped making progress. Check the backup details and the child site error log, then try again.', 'mainwp' ),
             self::ERR_RETRY_EXHAUSTED               => esc_html__( 'Backup did not complete after every retry was used. The child site may be overloaded, have insufficient resources, or be behind a firewall that blocks long-running requests. Check the child site status and try again during low-traffic hours.', 'mainwp' ),
             self::ERR_ALREADY_RUNNING               => esc_html__( 'Another backup is in progress for this site. Wait for it to finish or for the stale process to be detected, then try again.', 'mainwp' ),
             self::ERR_MUTEX_WRITE_FAILED            => esc_html__( 'The site could not write its backup lock to the database. The database may be busy or unreachable. Try again in a few minutes.', 'mainwp' ),

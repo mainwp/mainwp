@@ -42,3 +42,23 @@ test('completion marks phases complete and failure retains the last active phase
     context.mainwpBackupProgressSteps(list, 'completed', 100, 'completed', 'full');
     assert.ok(icons(list).every(icon => icon === 'green check icon'));
 });
+test('Child completion alone cannot finish the checklist', () => {
+    const list = element();
+    context.mainwpBackupProgressSteps(list, 'completed', 37, 'running', 'full');
+    assert.ok(!icons(list).every(icon => icon === 'green check icon'));
+    context.mainwpBackupProgressSteps(list, 'uploading', 37, 'running', 'full');
+    assert.equal(icons(list)[3], 'green circle notched loading icon');
+    assert.equal(icons(list)[4], 'grey clock outline icon');
+    assert.equal(list.children[4].children[1].value, 'Finalize Backup');
+    context.mainwpBackupProgressSteps(list, 'submitting', 99, 'running', 'full');
+    assert.equal(icons(list)[4], 'green circle notched loading icon');
+    assert.notEqual(list.children[4].children[1].value, 'Backup Finalized');
+    context.mainwpBackupProgressSteps(list, 'completed', 100, 'completed', 'full');
+    assert.ok(icons(list).every(icon => icon === 'green check icon'));
+});
+test('both UI consumers prefer the Dashboard progress phase', () => {
+    assert.match(source, /site\.progress_phase \|\| site\.phase/);
+    const view = fs.readFileSync(require.resolve('../../pages/backup/page-mainwp-backup-snapshots-view.php'), 'utf8');
+    assert.match(view, /progressPhase = data\.progress_phase \|\| data\.phase/);
+    assert.match(view, /phase: progressPhase/);
+});

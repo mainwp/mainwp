@@ -302,11 +302,11 @@ class MainWP_Backup_Progress_Recording_Test extends \WP_UnitTestCase {
 	}
 
 	/**
-	 * A terminal completed phase is allowed to report 100%.
+	 * Child completion does not describe the Dashboard copy.
 	 *
 	 * @return void
 	 */
-	public function test_percent_completed_phase_allows_100() {
+	public function test_child_completed_phase_does_not_allow_100() {
 		MainWP_Backup_Executor::record_child_progress(
 			self::TASK_ID,
 			self::SITE_ID,
@@ -321,8 +321,8 @@ class MainWP_Backup_Progress_Recording_Test extends \WP_UnitTestCase {
 
 		$response = \MainWP\Dashboard\MainWP_Post_Backup_Handler::build_task_progress_response( $this->get_row() );
 
-		$this->assertSame( 'completed', $response['status'] );
-		$this->assertSame( 100, $response['percent'] );
+		$this->assertSame( 'running', $response['status'] );
+		$this->assertNull( $response['percent'] );
 	}
 
 	/**
@@ -451,7 +451,7 @@ class MainWP_Backup_Progress_Recording_Test extends \WP_UnitTestCase {
 		$this->assertSame( 'idle', \MainWP\Dashboard\MainWP_Post_Backup_Handler::build_task_progress_response( null )['status'] );
 
 		MainWP_Backup_Executor::record_child_progress( self::TASK_ID, self::SITE_ID, array( 'phase' => 'completed' ) );
-		$this->assertSame( 'completed', \MainWP\Dashboard\MainWP_Post_Backup_Handler::build_task_progress_response( $this->get_row() )['status'] );
+		$this->assertSame( 'running', \MainWP\Dashboard\MainWP_Post_Backup_Handler::build_task_progress_response( $this->get_row() )['status'] );
 
 		MainWP_Backup_Executor::record_child_progress( self::TASK_ID, self::SITE_ID, array( 'phase' => 'failed' ) );
 		$this->assertSame( 'failed', \MainWP\Dashboard\MainWP_Post_Backup_Handler::build_task_progress_response( $this->get_row() )['status'] );
@@ -460,6 +460,140 @@ class MainWP_Backup_Progress_Recording_Test extends \WP_UnitTestCase {
 		$response = \MainWP\Dashboard\MainWP_Post_Backup_Handler::build_task_progress_response( $this->get_row() );
 		$this->assertSame( 'running', $response['status'] );
 		$this->assertSame( 'Working', $response['label'] );
+	}
+
+	/**
+	 * A completed Child remains in progress through partial copy and snapshot recording.
+	 *
+	 * @return void
+	 */
+	public function test_dashboard_copy_counts_local_bytes_and_resume() {
+		$dir = \MainWP\Dashboard\MainWP_Backup_Private_Root::site_dir( self::SITE_ID );
+		$this->assertIsString( $dir );
+		$file                  = $dir . 'progress-fixture.tar.gz';
+		$row                   = $this->get_row();
+		$row->child_phase      = 'completed';
+		$row->bytes_downloaded = 100;
+		$row->bytes_expected   = 100;
+		$row->fetchResult      = array(
+			'full' => 'archive.tar.gz',
+			'size' => 100,
+		);
+		$row->downloadedFULL   = $file;
+		try {
+			foreach ( array( 0, 25, 60, 10, 100 ) as $bytes ) {
+				file_put_contents( $file, str_repeat( 'x', $bytes ) );
+				$response = \MainWP\Dashboard\MainWP_Post_Backup_Handler::build_task_progress_response( $row );
+				$this->assertSame( 'running', $response['status'] );
+				$this->assertSame( min( 99, $bytes ), $response['percent'] );
+				$this->assertSame( $bytes, $response['dashboard_transfer']['bytes_done'] );
+				$this->assertSame( 100, $response['bytes_done'] );
+				$this->assertSame( 100, $response['child_bytes_done'] );
+				$this->assertSame( 100 === $bytes ? 'Recording backup snapshot' : 'Copying backup to Dashboard', $response['label'] );
+			}
+			$row->fetchResult['size'] = 0;
+			$this->assertNull( \MainWP\Dashboard\MainWP_Post_Backup_Handler::build_task_progress_response( $row )['percent'] );
+			$row->fetchResult  = array(
+				'db'   => 'database.zip',
+				'size' => 200,
+			);
+			$row->downloadedDB = $file;
+			$this->assertSame( 50, \MainWP\Dashboard\MainWP_Post_Backup_Handler::build_task_progress_response( $row )['percent'] );
+			$row->child_phase          = '';
+			$row->child_backup_task_id = '';
+			$this->assertSame( 50, \MainWP\Dashboard\MainWP_Post_Backup_Handler::build_task_progress_response( $row, true )['percent'], 'Older Child responses have no task phase.' );
+			$this->assertSame( 'idle', \MainWP\Dashboard\MainWP_Post_Backup_Handler::build_task_progress_response( $row )['status'], 'Cleared rows must not revive a closed copy.' );
+			$row->child_phase = 'completed';
+			$db_file          = $dir . 'progress-database.zip';
+			file_put_contents( $db_file, str_repeat( 'x', 50 ) );
+			$row->downloadedDB = $db_file;
+			$row->fetchResult  = array(
+				'full'      => 'archive.tar.gz',
+				'db'        => 'database.zip',
+				'artifacts' => array(
+					array(
+						'file' => 'archive.tar.gz',
+						'size' => 100,
+					),
+					array(
+						'file' => 'database.zip',
+						'size' => 200,
+					),
+				),
+			);
+			$combined          = \MainWP\Dashboard\MainWP_Post_Backup_Handler::build_task_progress_response( $row );
+			$this->assertSame(
+				array(
+					'bytes_done'     => 150,
+					'bytes_expected' => 300,
+				),
+				$combined['dashboard_transfer']
+			);
+			$this->assertSame( 50, $combined['percent'] );
+			wp_delete_file( $db_file );
+			$row->fetchResult    = array(
+				'full' => 'archive.tar.gz',
+				'size' => 0,
+			);
+			$row->downloadedFULL = __FILE__;
+			$this->assertSame( 0, \MainWP\Dashboard\MainWP_Post_Backup_Handler::build_task_progress_response( $row )['dashboard_transfer']['bytes_done'] );
+		} finally {
+			wp_delete_file( $file );
+		}
+	}
+
+	/**
+	 * Incremental artifact bytes use the executor's run directory, including resumed parts.
+	 *
+	 * @return void
+	 */
+	public function test_incremental_copy_counts_each_artifact() {
+		$dir = \MainWP\Dashboard\MainWP_Backup_Private_Root::site_dir( self::SITE_ID );
+		$this->assertIsString( $dir );
+		$row                       = $this->get_row();
+		$row->child_phase          = 'completed';
+		$row->child_backup_task_id = 'transfer-fixture';
+		$dir                      .= MainWP_Backup_Executor::run_dir_name( $row->child_backup_task_id ) . '/';
+		wp_mkdir_p( $dir );
+		$row->fetchResult = array(
+			'artifacts' => array(
+				array(
+					'file' => 'part.zip',
+					'size' => 100,
+					'role' => 'part',
+				),
+				array(
+					'file' => 'db.zip',
+					'size' => 100,
+					'role' => 'db',
+				),
+				array(
+					'file' => 'tombstones.json',
+					'size' => 0,
+					'role' => 'tombstones',
+				),
+			),
+		);
+		try {
+			file_put_contents( $dir . 'part.zip', str_repeat( 'x', 100 ) );
+			file_put_contents( $dir . 'db.zip', str_repeat( 'x', 20 ) );
+			file_put_contents( $dir . 'tombstones.json', '' );
+			$response = \MainWP\Dashboard\MainWP_Post_Backup_Handler::build_task_progress_response( $row );
+			$this->assertSame(
+				array(
+					'bytes_done'     => 120,
+					'bytes_expected' => 200,
+				),
+				$response['dashboard_transfer']
+			);
+			$this->assertSame( 60, $response['percent'] );
+			$this->assertSame( 'running', $response['status'] );
+		} finally {
+			foreach ( array( 'part.zip', 'db.zip', 'tombstones.json' ) as $file ) {
+				wp_delete_file( $dir . $file );
+			}
+			rmdir( $dir );
+		}
 	}
 
 	/**

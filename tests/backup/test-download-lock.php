@@ -78,6 +78,99 @@ class MainWP_Download_Lock_Test extends MainWP_Abilities_Test_Case { // phpcs:ig
 		parent::tear_down();
 	}
 
+	/** An inactive worker must not block its partial archive for an hour. */
+	public function test_inactive_lock_is_reclaimed_after_native_inactivity_window() {
+		$file = $this->dir . 'inactive.zip';
+		file_put_contents( $file, 'partial archive' );
+		file_put_contents(
+			$file . '.downloading',
+			wp_json_encode(
+				array(
+					'started' => time() - 601,
+					'token'   => 'dead-worker',
+				)
+			)
+		);
+		$this->assertTrue( MainWP_Backup_File_Manager::acquire_download_lock( $file, 42, 7 ) );
+		$this->assertSame( 'partial archive', file_get_contents( $file ) );
+		MainWP_Backup_File_Manager::release_download_lock( $file );
+	}
+
+	/** A live writer must survive even an expired sidecar observation. */
+	public function test_stale_sidecar_cannot_be_reclaimed_while_artifact_is_open() {
+		$file = $this->dir . 'writing.zip';
+		file_put_contents( $file, 'partial archive' );
+		$payload = wp_json_encode(
+			array(
+				'started' => time() - 7200,
+				'token'   => 'active-worker',
+			)
+		);
+		file_put_contents( $file . '.downloading', $payload );
+		$writer = fopen( $file . '.downloading.writer', 'c+b' );
+		$this->assertTrue( flock( $writer, LOCK_EX | LOCK_NB ) );
+		try {
+			$this->assertFalse( MainWP_Backup_File_Manager::acquire_download_lock( $file, 42, 7 ) );
+			MainWP_Backup_File_Manager::cleanup_stale_download_locks( $this->dir );
+			$this->assertSame( $payload, file_get_contents( $file . '.downloading' ) );
+		} finally {
+			fclose( $writer );
+		}
+		$this->assertTrue( MainWP_Backup_File_Manager::acquire_download_lock( $file, 42, 7 ) );
+		$this->assertSame( 'partial archive', file_get_contents( $file ) );
+		MainWP_Backup_File_Manager::release_download_lock( $file );
+	}
+
+	/** A repeated old cleanup must leave its successor intact. */
+	public function test_repeated_release_preserves_successor() {
+		$file = $this->dir . 'successor.zip';
+		$this->assertTrue( MainWP_Backup_File_Manager::acquire_download_lock( $file, 42, 7 ) );
+		$successor = wp_json_encode(
+			array(
+				'started' => time(),
+				'token'   => 'successor',
+			)
+		);
+		file_put_contents( $file . '.downloading', $successor );
+		MainWP_Backup_File_Manager::release_download_lock( $file );
+		MainWP_Backup_File_Manager::release_download_lock( $file );
+		$this->assertFileExists( $file . '.downloading' );
+		$this->assertSame( $successor, file_get_contents( $file . '.downloading' ) );
+	}
+
+	/** A vanished sidecar must not erase the token needed to fence later cleanup. */
+	public function test_missing_sidecar_release_preserves_later_successor() {
+		$file = $this->dir . 'vanished-before-release.zip';
+		$this->assertTrue( MainWP_Backup_File_Manager::acquire_download_lock( $file, 42, 7 ) );
+		unlink( $file . '.downloading' );
+		MainWP_Backup_File_Manager::release_download_lock( $file );
+		$successor = wp_json_encode(
+			array(
+				'started' => time(),
+				'token'   => 'successor',
+			)
+		);
+		file_put_contents( $file . '.downloading', $successor );
+		MainWP_Backup_File_Manager::release_download_lock( $file );
+		$this->assertSame( $successor, file_get_contents( $file . '.downloading' ) );
+	}
+
+	/** The documented administrative clear remains available to a never-owner caller. */
+	public function test_never_owner_can_clear_legacy_lock() {
+		$file = $this->dir . 'administrative-clear.zip';
+		file_put_contents(
+			$file . '.downloading',
+			wp_json_encode(
+				array(
+					'started' => time(),
+					'token'   => 'legacy-owner',
+				)
+			)
+		);
+		MainWP_Backup_File_Manager::release_download_lock( $file );
+		$this->assertFileDoesNotExist( $file . '.downloading' );
+	}
+
 	/**
 	 * Unsupported hard links must still permit exactly one owner and release.
 	 */
@@ -231,13 +324,30 @@ class MainWP_Download_Lock_Test extends MainWP_Abilities_Test_Case { // phpcs:ig
 		$website->privkey                = base64_encode( $pem );
 		$website->download_token_support = '0';
 		$this->assertTrue( MainWP_Backup_File_Manager::acquire_download_lock( $file, $site_id, 7 ) );
-		$filter = function () use ( $file, $lock ) {
+		$slot = \MainWP\Dashboard\MainWP_Backup_Monitor::acquire_backup_slot( 1, 'native' );
+		$this->assertIsString( $slot );
+		\MainWP\Dashboard\MainWP_Backup_Monitor::begin_native_lease( $slot );
+		$filter = function () use ( $file, $lock, $slot ) {
+			global $wpdb;
+			$name  = \MainWP\Dashboard\MainWP_Backup_Monitor::SLOT_OPTION_PREFIX . '1';
+			$raw   = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name ) );
+			$lease = json_decode( $raw, true );
+			$this->assertSame( $slot, $lease['token'] );
+			$lease['heartbeat'] = time() - 7200;
+			$wpdb->update( $wpdb->options, array( 'option_value' => wp_json_encode( $lease ) ), array( 'option_name' => $name ) );
+			$contender = fopen( $file . '.downloading.writer', 'c+b' );
+			$this->assertFalse( flock( $contender, LOCK_EX | LOCK_NB ), 'The real artifact entry must exclude a second writer before transport.' );
+			fclose( $contender );
 			$data            = json_decode( file_get_contents( $lock ), true );
 			$data['started'] = time() - 120;
 			unlink( $lock );
 			do_action( 'mainwp_download_to_file_progress', $file, 50 );
 			file_put_contents( $lock, wp_json_encode( $data ) );
 			do_action( 'mainwp_download_to_file_progress', $file, 100 );
+			$live = json_decode( $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name ) ), true );
+			$this->assertGreaterThan( time() - 60, $live['heartbeat'] );
+			$this->assertSame( 600, $live['lease'] );
+			$this->assertFalse( \MainWP\Dashboard\MainWP_Backup_Monitor::acquire_backup_slot( 1, 'native' ) );
 			$renewed = json_decode( file_get_contents( $lock ), true );
 			$this->assertGreaterThan( $data['started'], $renewed['started'] );
 			$this->assertSame( $data['token'], $renewed['token'] );
@@ -254,6 +364,8 @@ class MainWP_Download_Lock_Test extends MainWP_Abilities_Test_Case { // phpcs:ig
 			MainWP_Backup_File_Manager::download_backup_artifact( $website, 'heartbeat.zip', $file, false, null, null );
 			$this->assertSame( $before, has_action( 'mainwp_download_to_file_progress' ) );
 		} finally {
+			\MainWP\Dashboard\MainWP_Backup_Monitor::end_native_lease( $slot );
+			\MainWP\Dashboard\MainWP_Backup_Monitor::release_backup_slot( $slot );
 			remove_filter( 'mainwp_download_to_file_pre', $filter );
 			MainWP_Backup_File_Manager::release_download_lock( $file );
 		}

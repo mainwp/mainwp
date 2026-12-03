@@ -5716,7 +5716,7 @@ class MainWP_Backup_Incremental_Sender_Test extends MainWP_Abilities_Test_Case {
 		if ( $replace_parent ) {
 			$this->assertFalse( $cycle['result'], 'A delta cannot be recorded against a different parent.' );
 			$this->assertSame( 'full', MainWP_Backup_Snapshots::instance()->get_latest_complete( $site_id, $task->id )->type );
-			$remaining = array_filter( glob( $run_dir . '*' ), static fn( $path ) => ! str_ends_with( $path, '.downloading.reclaim' ) );
+			$remaining = array_filter( glob( $run_dir . '*' ), static fn( $path ) => ! str_ends_with( $path, '.downloading.reclaim' ) && ! str_ends_with( $path, '.downloading.writer' ) );
 			$this->assertSame( array(), $remaining, 'The abandoned run must leave no staged artifact.' );
 			$this->assertSame( array_fill( 0, count( $artifacts ), true ), $deleted_under_lock, 'Delete every artifact under the record lock before dropping the child handle.' );
 			$this->assertFalse( $this->run_cycle( $site_id, $task )['result'] );

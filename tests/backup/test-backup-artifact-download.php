@@ -114,6 +114,11 @@ class MainWP_Backup_Artifact_Download_Test extends MainWP_Abilities_Test_Case {
 			if ( file_exists( $file ) ) {
 				unlink( $file );
 			}
+			foreach ( array( '.downloading.writer', '.downloading.reclaim' ) as $sidecar ) {
+				if ( file_exists( $file . $sidecar ) ) {
+					unlink( $file . $sidecar );
+				}
+			}
 			// The token-flow test nests its file in a per-run test-dl-* dir; left behind, those pile up under the reused site ids and trip other suites' teardowns.
 			$dir = dirname( $file );
 			if ( str_contains( $dir, '/test-dl-' ) && is_dir( $dir ) ) {
@@ -138,6 +143,107 @@ class MainWP_Backup_Artifact_Download_Test extends MainWP_Abilities_Test_Case {
 		$path                = \MainWP\Dashboard\MainWP_Backup_Private_Root::site_dir( (int) $website->id ) . 'mainwp-test-artifact-' . wp_rand( 1000, 999999 ) . '.bin';
 		$this->local_files[] = $path;
 		return $path;
+	}
+
+	/** Cached verification must exclude a contender even when its marker becomes stale. */
+	public function test_cached_hash_holds_writer_through_stale_marker_check() {
+		$website = $this->make_site( false );
+		$local   = $this->local_file( $website );
+		$bytes   = 'cached archive';
+		file_put_contents( $local, $bytes );
+		$this->assertTrue( MainWP_Backup_File_Manager::acquire_download_lock( $local, (int) $website->id, 7 ) );
+		$progress = function () use ( $local, $website ) {
+			$contender = fopen( $local . '.downloading.writer', 'c+b' );
+			$acquired  = flock( $contender, LOCK_EX | LOCK_NB );
+			fclose( $contender );
+			$this->assertFalse( $acquired, 'Cached hashing must hold the same writer guard as transfer.' );
+			$marker            = json_decode( file_get_contents( $local . '.downloading' ), true );
+			$marker['started'] = time() - 601;
+			file_put_contents( $local . '.downloading', wp_json_encode( $marker ) );
+			$this->assertFalse( MainWP_Backup_File_Manager::acquire_download_lock( $local, (int) $website->id, 8 ) );
+			$this->assertSame( $marker['token'], json_decode( file_get_contents( $local . '.downloading' ), true )['token'] );
+		};
+		add_action( 'mainwp_backup_hash_progress', $progress );
+		try {
+			$this->assertTrue( MainWP_Backup_File_Manager::matches_sha256( $local, hash( 'sha256', $bytes ) ) );
+		} finally {
+			remove_action( 'mainwp_backup_hash_progress', $progress );
+			MainWP_Backup_File_Manager::release_download_lock( $local );
+		}
+		$this->assertSame( $bytes, file_get_contents( $local ) );
+		$guard = fopen( $local . '.downloading.writer', 'c+b' );
+		$this->assertTrue( flock( $guard, LOCK_EX | LOCK_NB ), 'Cached verification must release its descriptor.' );
+		fclose( $guard );
+	}
+
+	/** Neither entrypoint may touch an archive held by a competing writer. */
+	public function test_artifact_and_cached_hash_refuse_competing_writer() {
+		$website = $this->make_site( false );
+		$local   = $this->local_file( $website );
+		$bytes   = 'owned archive';
+		file_put_contents( $local, $bytes );
+		$this->assertTrue( MainWP_Backup_File_Manager::acquire_download_lock( $local, (int) $website->id, 7 ) );
+		$guard = fopen( $local . '.downloading.writer', 'c+b' );
+		$this->assertTrue( flock( $guard, LOCK_EX | LOCK_NB ) );
+		try {
+			$this->assertFalse( MainWP_Backup_File_Manager::matches_sha256( $local, 'invalid' ) );
+			foreach ( array( 'artifact', 'cached' ) as $entrypoint ) {
+				try {
+					if ( 'artifact' === $entrypoint ) {
+						MainWP_Backup_File_Manager::download_backup_artifact( $website, 'backup.zip', $local, strlen( $bytes ), null, null, false, hash( 'sha256', $bytes ) );
+					} else {
+						MainWP_Backup_File_Manager::matches_sha256( $local, hash( 'sha256', $bytes ) );
+					}
+					$this->fail( $entrypoint . ' accepted a competing writer.' );
+				} catch ( MainWP_Exception $error ) {
+					$this->assertSame( MainWP_Backup_Error_Codes::ERR_ALREADY_RUNNING, $error->get_message_error_code() );
+				}
+				$this->assertSame( $bytes, file_get_contents( $local ) );
+			}
+		} finally {
+			fclose( $guard );
+			MainWP_Backup_File_Manager::release_download_lock( $local );
+		}
+	}
+
+	/** A recoverable interruption releases its writer and keeps the resumable prefix. */
+	public function test_interrupted_artifact_releases_writer_for_next_continuation() {
+		$website  = $this->make_site( false );
+		$local    = $this->local_file( $website );
+		$attempt  = 0;
+		$bytes    = 'partial archive completed';
+		$download = function () use ( $local, &$attempt, $bytes ) {
+			$contender = fopen( $local . '.downloading.writer', 'c+b' );
+			$this->assertFalse( flock( $contender, LOCK_EX | LOCK_NB ) );
+			fclose( $contender );
+			if ( 1 === ++$attempt ) {
+				file_put_contents( $local, 'partial archive' );
+				throw new MainWP_Exception( 'Interrupted transfer', '', MainWP_Backup_Error_Codes::ERR_HTTP_ERROR );
+			}
+			$this->assertSame( 'partial archive', file_get_contents( $local ) );
+			file_put_contents( $local, ' completed', FILE_APPEND );
+			return true;
+		};
+		add_filter( 'mainwp_download_to_file_pre', $download );
+		try {
+			for ( $run = 0; $run < 2; ++$run ) {
+				$this->assertTrue( MainWP_Backup_File_Manager::acquire_download_lock( $local, (int) $website->id, 7 ) );
+				try {
+					MainWP_Backup_File_Manager::download_backup_artifact( $website, 'backup.zip', $local, strlen( $bytes ), null, null, false, hash( 'sha256', $bytes ) );
+					$this->assertSame( 1, $run );
+				} catch ( MainWP_Exception $error ) {
+					$this->assertSame( 0, $run );
+					$this->assertSame( MainWP_Backup_Error_Codes::ERR_HTTP_ERROR, $error->get_message_error_code() );
+				} finally {
+					MainWP_Backup_File_Manager::release_download_lock( $local );
+				}
+			}
+		} finally {
+			remove_filter( 'mainwp_download_to_file_pre', $download );
+		}
+		$this->assertSame( 2, $attempt );
+		$this->assertSame( $bytes, file_get_contents( $local ) );
+		$this->assertFileDoesNotExist( $local . '.downloading' );
 	}
 
 	/**

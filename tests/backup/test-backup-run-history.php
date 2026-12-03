@@ -2268,6 +2268,8 @@ class MainWP_Backup_Run_History_Test extends MainWP_Abilities_Test_Case {
 	/**
 	 * Both passive polls and active backup requests record the Child's stall reason.
 	 *
+	 * @param int $budget Seconds available to advance the backup.
+	 *
 	 * @testWith [0]
 	 *           [1]
 	 */

@@ -165,7 +165,6 @@ MainWP is pronounced as the word "Main" followed by the letters "WP" ("double-u 
 
 = 6.5.2 - 12-03-2026 =
 
-* Security: Downloading an archive from the legacy Backups panel now requires current permission to access the site and download its backups.
 * Added: Test Restore can use an empty database created in your hosting control panel. Enter its name in the Built-In Backups settings when your host restricts database creation.
 * Fixed: Large backup archives can download in smaller parts on hosts that limit the size of a single response.
 * Fixed: Interrupted backup downloads can resume sooner from the partial file already on the Dashboard.
@@ -174,6 +173,7 @@ MainWP is pronounced as the word "Main" followed by the letters "WP" ("double-u 
 * Fixed: Corrected PHP and WordPress compatibility warnings when updating or activating plugins.
 * Fixed: The REST API returns the full list of pending updates. API clients can filter the list to connected sites to match the Overview counts.
 * Updated: When deleting a backup task, you can preview the snapshots and cloud copies affected and see whether deletion is in progress, finished, or stopped.
+* Updated: Downloading an archive from the legacy Backups panel now requires current permission to access the site and download its backups.
 
 = 6.5.1 - 11-25-2026 =
 

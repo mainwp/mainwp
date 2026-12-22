@@ -299,18 +299,18 @@ class Log_Events_List_Table { //phpcs:ignore -- NOSONAR - complex.
                 $child_time = MainWP_Utility::format_timezone( (int) $record->created, false, $site_dtf );
                 if ( ! empty( $child_time ) ) {
                     /* translators: %s: Child site time */
-                    $tooltip_text = esc_attr__( 'Child Site time: %s', 'mainwp' );
+                    $tooltip_text = sprintf( __( 'Child Site time: %s', 'mainwp' ), $child_time );
                     $date_string  = sprintf(
-                        '<span data-tooltip="' . $tooltip_text . ' " created-time="' . esc_attr( $record->created ) . '" data-inverted="" data-position="right center"><time datetime="%s" class="relative-time record-created">%s</time></span>',
-                        $child_time,
-                        mainwp_module_log_get_iso_8601_extended_date( $record->created ),
-                        MainWP_Utility::format_timezone( $record->created )
+                        '<span data-tooltip="%s" created-time="' . esc_attr( $record->created ) . '" data-inverted="" data-position="right center"><time datetime="%s" class="relative-time record-created">%s</time></span>',
+                        esc_attr( $tooltip_text ),
+                        esc_attr( mainwp_module_log_get_iso_8601_extended_date( $record->created ) ),
+                        esc_html( MainWP_Utility::format_timezone( $record->created ) )
                     );
                 } else {
                     $date_string = sprintf(
                         '<time datetime="%s" created-time="' . esc_attr( $record->created ) . '" class="relative-time record-created">%s</time>',
-                        mainwp_module_log_get_iso_8601_extended_date( $record->created ),
-                        MainWP_Utility::format_timezone( $record->created )
+                        esc_attr( mainwp_module_log_get_iso_8601_extended_date( $record->created ) ),
+                        esc_html( MainWP_Utility::format_timezone( $record->created ) )
                     );
                 }
                 $out     = $date_string;

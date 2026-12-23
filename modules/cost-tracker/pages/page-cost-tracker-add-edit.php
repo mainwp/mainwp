@@ -424,8 +424,15 @@ class Cost_Tracker_Add_Edit {
                     </label>
                     <div class="five wide column" data-tooltip="<?php esc_attr_e( 'Please input a value using a single decimal point (.) without thousand separators or currency symbols.', 'mainwp' ); ?>" data-inverted="" data-position="left center">
                         <div class="ui left labeled input">
+                            <?php
+                            // The stored decimal(26,8) as text, trailing fractional zeros dropped: no float round trip.
+                            $prefill_price = $prefill_cost ? (string) $prefill_cost->price : '';
+                            if ( false !== strpos( $prefill_price, '.' ) ) {
+                                $prefill_price = rtrim( rtrim( $prefill_price, '0' ), '.' );
+                            }
+                            ?>
                             <label for="mainwp_module_cost_tracker_edit_price" class="ui label"><?php echo esc_html( $currency_symbol ); ?></label>
-                            <input type="text" class="settings-field-value-change-handler" name="mainwp_module_cost_tracker_edit_price" id="mainwp_module_cost_tracker_edit_price" value="<?php echo $prefill_cost ? esc_html( rtrim( rtrim( number_format( (float) $prefill_cost->price, max( 8, (int) $dec ), '.', '' ), '0' ), '.' ) ) : ''; ?>">
+                            <input type="text" class="settings-field-value-change-handler" name="mainwp_module_cost_tracker_edit_price" id="mainwp_module_cost_tracker_edit_price" value="<?php echo esc_html( $prefill_price ); ?>">
                         </div>
                     </div>
                 </div>

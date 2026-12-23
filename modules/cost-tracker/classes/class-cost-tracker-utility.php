@@ -718,6 +718,10 @@ class Cost_Tracker_Utility {
                 'name'   => 'Namibian Dollar',
                 'symbol' => '$',
             ),
+            'XNO' => array(
+                'name'   => 'Nano',
+                'symbol' => 'Ӿ',
+            ),
             'NPR' => array(
                 'name'   => 'Nepalese Rupee',
                 'symbol' => '₨',

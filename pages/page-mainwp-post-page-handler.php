@@ -1273,9 +1273,18 @@ class MainWP_Post_Page_Handler { // phpcs:ignore Generic.Classes.OpeningBraceSam
             )
         );
 
-        foreach ( $post_custom as $meta_key => $meta_values ) {
+        foreach ( (array) $post_custom as $meta_key => $meta_values ) {
+            $meta_key      = (string) $meta_key;
+            $unslashed_key = wp_unslash( $meta_key );
+
+            // Child custom fields must never supply the Dashboard's embed cache or protected metadata.
+            if ( ! is_array( $meta_values ) || 0 === stripos( $unslashed_key, '_oembed_' ) || is_protected_meta( $meta_key, 'post' )
+                || ( $unslashed_key !== $meta_key && is_protected_meta( $unslashed_key, 'post' ) ) ) {
+                continue;
+            }
+
             foreach ( $meta_values as $meta_value ) {
-                    update_post_meta( $new_post_id, $meta_key, $meta_value );
+                update_post_meta( $new_post_id, wp_slash( $meta_key ), wp_slash( $meta_value ) );
             }
         }
 

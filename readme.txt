@@ -7,7 +7,7 @@ Plugin URI: https://mainwp.com
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 8.3
-Stable tag: 6.5.3
+Stable tag: 6.5.4
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -162,6 +162,10 @@ MainWP is pronounced as the word "Main" followed by the letters "WP" ("double-u 
 11. Dashboard Insights
 
 == Changelog ==
+
+= 6.5.4 - 12-28-2026 =
+
+* Security: Strengthened validation of content loaded from connected sites in the Dashboard editor.
 
 = 6.5.3 - 12-22-2026 =
 

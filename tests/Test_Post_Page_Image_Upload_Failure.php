@@ -537,7 +537,7 @@ class Test_Post_Page_Image_Upload_Failure extends \WP_UnitTestCase {
 	public function test_responsive_sources_use_generated_local_sizes(): void {
 		$source = $this->source_url;
 		$candidates = $source . 'success-75x5.png 75w, ' . $source . 'success-800x600.png 800w';
-		$content    = '<picture><source srcset="' . $candidates . '"><img src="' . $source . 'success.png"></picture>';
+		$content    = '<a href="' . $source . 'success-75x5.png">Small</a><picture><source srcset="' . $candidates . '"><img src="' . $source . 'success.png"></picture>';
 		add_image_size( 'mainwp-test-candidate', 75, 5, true );
 		try {
 			$result = $this->import( 'embedded', $content );
@@ -546,8 +546,10 @@ class Test_Post_Page_Image_Upload_Failure extends \WP_UnitTestCase {
 		}
 		$local = $this->upload_dir['url'];
 		$this->assertFileExists( $this->upload_dir['path'] . '/success-75x5.png' );
-		$this->assertStringContainsString( 'srcset="' . $local . '/success-75x5.png 75w, ' . $source . 'success-800x600.png 800w"', $result );
-		$this->assertSame( array( $source . 'success.png' => 1 ), $this->downloads );
+		$this->assertStringContainsString( 'srcset="' . $local . '/success-75x5.png 75w, ' . $local . '/success-800x600.png 800w"', $result );
+		$this->assertStringContainsString( 'href="' . $local . '/success-75x5.png"', $result );
+		$this->assertFileExists( $this->upload_dir['path'] . '/success-800x600.png' );
+		$this->assertSame( array( $source . 'success.png' => 1, $source . 'success-800x600.png' => 1 ), $this->downloads );
 	}
 
 	/** A size suffix alone does not identify a thumbnail. A missing linked original can fall back. */
@@ -560,17 +562,19 @@ class Test_Post_Page_Image_Upload_Failure extends \WP_UnitTestCase {
 			array( 'baseurl' => $source ),
 			static function ( $url ) use ( &$requests, $source, $local ) {
 				$requests[] = $url;
-				if ( $source . 'poster.png' === $url ) {
+				if ( $source . 'poster.png' === $url || $source . 'missing-800x600.png' === $url ) {
 					throw new \RuntimeException( 'Remote file unavailable.' );
 				}
 				return array( 'url' => $local . basename( $url ) );
 			},
 			$downloads
 		);
-		$html = '<img src="' . $source . 'icon-32x32.png"><img src="' . $source . 'original-800x600.png">'
-			. '<a href="' . $source . 'poster.png"><img src="' . $source . 'poster-150x150.png"></a>';
+		$html = '<a href="' . $source . 'original.png">Other link</a><img src="' . $source . 'icon-32x32.png"><img src="' . $source . 'original-800x600.png">'
+			. '<a href="' . $source . 'poster.png"><img src="' . $source . 'poster-1200x900.png"></a>';
 		$this->assertSame( str_replace( 'src="' . $source, 'src="' . $local, $html ), $importer->rewrite_html( $html ) );
-		$this->assertSame( array( $source . 'icon-32x32.png', $source . 'original-800x600.png', $source . 'poster.png', $source . 'poster-150x150.png' ), $requests );
+		$missing = '<img src="' . $source . 'missing-800x600.png">';
+		$this->assertSame( $missing, $importer->rewrite_html( $missing ) );
+		$this->assertSame( array( $source . 'icon-32x32.png', $source . 'original-800x600.png', $source . 'poster.png', $source . 'poster-1200x900.png', $source . 'missing-800x600.png' ), $requests );
 	}
 
 	/** Import independent responsive files once, including when the post has no primary image source. */
@@ -606,7 +610,7 @@ class Test_Post_Page_Image_Upload_Failure extends \WP_UnitTestCase {
 			},
 			$downloads
 		);
-		$json = '{ "caption" : "' . $photo . '", "settings" : { "imageUrl" : "' . $photo . '" } }';
+		$json = '{ "caption" : "' . $photo . '", "cta" : { "url" : "' . $photo . '" }, "settings" : { "imageUrl" : "' . $photo . '" } }';
 		foreach ( array( $json, '<!-- wp:image ' . $json . ' /-->' ) as $value ) {
 			$this->assertSame( str_replace( '"imageUrl" : "' . $photo, '"imageUrl" : "' . $local, $value ), $importer->rewrite_advanced( $value, false ) );
 		}
@@ -617,6 +621,8 @@ class Test_Post_Page_Image_Upload_Failure extends \WP_UnitTestCase {
 		$tags->next_tag();
 		$this->assertSame( str_replace( '"imageUrl" : "' . $photo, '"imageUrl" : "' . $local, $json ), $tags->get_attribute( 'data-settings' ) );
 		$this->assertSame( $json, $tags->get_attribute( 'data-caption' ) );
+		$background = '<div data-background="url(' . $photo . ')"></div>';
+		$this->assertSame( str_replace( $photo, $local, $background ), $importer->rewrite_advanced( $background, false ) );
 		$css = '<style>/* url(' . $photo . ') */ .credit::after{content:"url(' . $photo . ')"} .hero{background:url("' . $photo . '")}</style>';
 		$this->assertSame( str_replace( 'background:url("' . $photo, 'background:url("' . $local, $css ), $importer->rewrite_advanced( $css, false ) );
 	}

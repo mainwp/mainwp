@@ -146,61 +146,68 @@ final class MainWP_Post_Image_Importer {
             return $content;
         }
 
-        // Resolve the references before editing, regardless of the order of links, images and sources.
-        $images = array();
-        $links  = array();
-        $tags   = new \WP_HTML_Tag_Processor( $content );
-        while ( $tags->next_tag() ) {
+        $media_urls       = array();
+        $failed_originals = array();
+        $has_links        = false;
+        $anchor           = '';
+        $tags             = new \WP_HTML_Tag_Processor( $content );
+        while ( $tags->next_tag( array( 'tag_closers' => 'visit' ) ) ) {
             $tag = $tags->get_tag();
-            if ( 'IMG' === $tag ) {
-                $url = $this->attribute_source( $tags->get_attribute( 'src' ), $withslashes );
-                if ( '' !== $url ) {
-                    $images[ $url ] = '';
+            if ( 'A' === $tag ) {
+                $anchor    = $tags->is_tag_closer() ? '' : $this->attribute_source( $tags->get_attribute( 'href' ), $withslashes );
+                $has_links = $has_links || '' !== $anchor;
+            } elseif ( 'IMG' === $tag && ! $tags->is_tag_closer() ) {
+                $value = $tags->get_attribute( 'src' );
+                $url   = $this->attribute_source( $value, $withslashes );
+                if ( '' === $url ) {
+                    continue;
                 }
-            } elseif ( 'A' === $tag ) {
-                $url = $this->attribute_source( $tags->get_attribute( 'href' ), $withslashes );
-                if ( '' !== $url ) {
-                    $links[ $url ] = true;
+                $original = $full_size ? preg_replace( '#-\d+x\d+(?=\.[^.\/]+\z)#', '', $url ) : $url;
+                $linked   = $original !== $url && $anchor === $original;
+                // A previous local write failure also applies to that attachment's dependent sizes.
+                if ( isset( $failed_originals[ $original ] ) ) {
+                    continue;
+                }
+                $local = $linked ? $this->import_source( $original, $url ) : $this->download( $url );
+                if ( $linked && null === $this->downloads[ $original ] ) {
+                    $failed_originals[ $original ] = true;
+                }
+                if ( '' !== $local ) {
+                    $media_urls[ $url ] = $local;
+                    if ( $local !== $value ) {
+                        $tags->set_attribute( 'src', $local );
+                    }
+                    if ( $full_size && '' !== $anchor && $anchor !== $url ) {
+                        $this->download( $anchor );
+                    }
                 }
             }
         }
-        foreach ( $images as $url => $unused ) {
-            // Retain the legacy thumbnail convention only when the post also names that original.
-            $original       = $full_size ? preg_replace( '#-\d{3}x\d{3}(?=\.[^.\/]+\z)#', '', $url ) : $url;
-            $use_original   = $original !== $url && ( isset( $images[ $original ] ) || isset( $links[ $original ] ) );
-            $images[ $url ] = $use_original ? $this->import_source( $original, $url ) : $this->import_source( $url, $original );
-        }
 
-        $tags = new \WP_HTML_Tag_Processor( $content );
+        $content = $tags->get_updated_html();
+        $tags    = new \WP_HTML_Tag_Processor( $content );
         while ( $tags->next_tag() ) {
             $tag = $tags->get_tag();
             if ( 'IMG' !== $tag && 'SOURCE' !== $tag ) {
                 continue;
             }
-            if ( 'IMG' === $tag ) {
-                $value = $tags->get_attribute( 'src' );
-                $url   = $this->attribute_source( $value, $withslashes );
-                if ( ! empty( $images[ $url ] ) && $images[ $url ] !== $value ) {
-                    $tags->set_attribute( 'src', $images[ $url ] );
-                }
-            }
             $srcset = $tags->get_attribute( 'srcset' );
             if ( is_string( $srcset ) ) {
-                $updated = $this->rewrite_srcset( $srcset, $withslashes, $full_size );
+                $updated = $this->rewrite_srcset( $srcset, $withslashes, $full_size, $media_urls );
                 if ( $updated !== $srcset ) {
                     $tags->set_attribute( 'srcset', $updated );
                 }
             }
         }
         $content = $tags->get_updated_html();
-        if ( empty( $links ) ) {
+        if ( ! $has_links ) {
             return $content;
         }
         $tags = new \WP_HTML_Tag_Processor( $content );
         while ( $tags->next_tag( 'A' ) ) {
             $value = $tags->get_attribute( 'href' );
             $url   = $this->attribute_source( $value, $withslashes );
-            $local = $images[ $url ] ?? ( $this->downloads[ $url ]['url'] ?? '' );
+            $local = $media_urls[ $url ] ?? ( $this->downloads[ $url ]['url'] ?? '' );
             if ( self::is_media_url( $local ) && $local !== $value ) {
                 $tags->set_attribute( 'href', $local );
             }
@@ -214,20 +221,25 @@ final class MainWP_Post_Image_Importer {
      * @param string $srcset Source attribute.
      * @param bool   $withslashes Whether source URLs use slash escaping.
      * @param bool   $full_size Whether to use generated sizes from an imported original.
+     * @param array  $media_urls Successful source-to-local references for the link pass.
      * @return string
      */
-    private function rewrite_srcset( $srcset, $withslashes, $full_size ) {
+    private function rewrite_srcset( $srcset, $withslashes, $full_size, &$media_urls ) {
         // A srcset URL ends at whitespace. A trailing comma also ends a descriptorless candidate.
         $updated = preg_replace_callback(
             '/\G([\s,]*)([^\s,][^\s]*)(?(?<=,)|[^,]*(?:,|$))/',
-            function ( $parts ) use ( $withslashes, $full_size ) {
+            function ( $parts ) use ( $withslashes, $full_size, &$media_urls ) {
                 $token = rtrim( $parts[2], ',' );
                 $url   = $this->attribute_source( $token, $withslashes );
                 if ( '' === $url ) {
                     return $parts[0];
                 }
                 $local = $this->responsive_url( $url, $full_size );
-                return '' === $local ? $parts[0] : substr_replace( $parts[0], $local, strlen( $parts[1] ), strlen( $token ) );
+                if ( '' === $local ) {
+                    return $parts[0];
+                }
+                $media_urls[ $url ] = $local;
+                return substr_replace( $parts[0], $local, strlen( $parts[1] ), strlen( $token ) );
             },
             $srcset
         );
@@ -256,7 +268,7 @@ final class MainWP_Post_Image_Importer {
                         return self::is_media_url( $local ) ? $local : '';
                     }
                 }
-                return '';
+                // The destination may not generate a size that exists on the source site.
             }
         }
         return $this->download( $url );
@@ -285,7 +297,7 @@ final class MainWP_Post_Image_Importer {
      * @return bool
      */
     private static function is_media_field( $name ) {
-        return (bool) preg_match( '/^(?:(?:image|media|background|background[-_]?image|bg|bg[-_]?image|poster|thumbnail|source)(?:[-_]?(?:url|src))?|lazy[-_]?(?:src|image)|src|url)$/i', $name );
+        return is_string( $name ) && (bool) preg_match( '/^(?:(?:images?|gallery|media|background|background[-_]?image|bg|bg[-_]?image|poster|thumbnail|source)(?:[-_]?(?:url|src))?|lazy[-_]?(?:src|image))$/i', $name );
     }
 
     /**
@@ -293,37 +305,44 @@ final class MainWP_Post_Image_Importer {
      *
      * @param string $json Structured builder or block attributes.
      * @param bool   $withslashes Whether to process slash-escaped URLs.
+     * @param bool   $media_context Whether the enclosing block or attribute identifies media.
      * @return string
      */
-    private function rewrite_json( $json, $withslashes ) {
+    private function rewrite_json( $json, $withslashes, $media_context = false ) {
         if ( ! is_array( json_decode( $json, true ) ) ) {
             return $json;
         }
-        // Consume whole JSON strings, including literal text that looks like another property.
-        $string  = '"(?:[^"\\\\]++|\\\\.)*+"';
-        $updated = preg_replace_callback(
-            '~(' . $string . ')(?:(\s*:\s*)(' . $string . '))?~s',
-            function ( $parts ) use ( $withslashes ) {
-                if ( ! isset( $parts[3] ) ) {
-                    return $parts[0];
+
+        // Walk validated JSON tokens so the object's role is known without reserializing its prose.
+        $contexts = array( $media_context );
+        $field    = null;
+        $updated  = preg_replace_callback(
+            '~"(?:[^"\\\\]++|\\\\.)*+"(?:\s*:)?|[][{},]~s',
+            function ( $parts ) use ( &$contexts, &$field, $withslashes ) {
+                $token = $parts[0];
+                $media = end( $contexts );
+                if ( '{' === $token || '[' === $token ) {
+                    $contexts[] = null === $field ? $media : self::is_media_field( $field );
+                } elseif ( '}' === $token || ']' === $token ) {
+                    array_pop( $contexts );
+                } elseif ( ':' === substr( $token, -1 ) ) {
+                    $field = json_decode( rtrim( substr( $token, 0, -1 ) ) );
+                    return $token;
+                } elseif ( '"' === $token[0] && ( $withslashes || false === strpos( $token, '\\/' ) ) ) {
+                    $value = json_decode( $token );
+                    if ( 'style' === $field || ( in_array( $field, array( 'background', 'backgroundImage', 'background-image', 'bg' ), true ) && false !== stripos( $value, 'url(' ) ) ) {
+                        $local = $this->rewrite_css( $value, false );
+                    } elseif ( self::is_media_field( $field ) || ( $media && in_array( $field, array( null, 'url', 'src' ), true ) ) ) {
+                        $local = $this->rewrite_value( $value, false );
+                    } else {
+                        $local = $value;
+                    }
+                    if ( $local !== $value ) {
+                        $token = wp_json_encode( $local, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP );
+                    }
                 }
-                if ( ! $withslashes && false !== strpos( $parts[3], '\\/' ) ) {
-                    return $parts[0];
-                }
-                $name  = json_decode( $parts[1] );
-                $value = json_decode( $parts[3] );
-                if ( 'style' === $name || ( preg_match( '/^(?:background(?:[-_]?image)?|bg)$/i', $name ) && false !== stripos( $value, 'url(' ) ) ) {
-                    $local = $this->rewrite_css( $value, false );
-                } elseif ( self::is_media_field( $name ) ) {
-                    $local = $this->rewrite_value( $value, false );
-                } else {
-                    return $parts[0];
-                }
-                if ( $local === $value ) {
-                    return $parts[0];
-                }
-                $encoded = wp_json_encode( $local, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP );
-                return $parts[1] . $parts[2] . $encoded;
+                $field = null;
+                return $token;
             },
             $json
         );
@@ -388,10 +407,12 @@ REGEX;
                 }
                 if ( 'style' === $name ) {
                     $updated = $this->rewrite_css( $value, $withslashes );
-                } elseif ( 'poster' === $name || self::is_media_field( substr( $name, 5 ) ) ) {
+                } elseif ( 'poster' === $name || self::is_media_field( substr( $name, 5 ) ) || ( in_array( $name, array( 'data-src', 'data-url' ), true ) && in_array( $tags->get_tag(), array( 'IMG', 'SOURCE', 'VIDEO' ), true ) ) ) {
                     $updated = $this->rewrite_value( $value, $withslashes );
-                    if ( preg_match( '/^\s*[\[{]/', $value ) ) {
-                        $updated = $this->rewrite_json( $value, $withslashes );
+                    if ( preg_match( '/^data-(?:bg|background)(?:[-_]?image)?$/i', $name ) && false !== stripos( $value, 'url(' ) ) {
+                        $updated = $this->rewrite_css( $value, $withslashes );
+                    } elseif ( preg_match( '/^\s*[\[{]/', $value ) ) {
+                        $updated = $this->rewrite_json( $value, $withslashes, true );
                     }
                 } elseif ( in_array( $name, array( 'data-settings', 'data-options', 'data-config', 'data-attributes' ), true ) ) {
                     $updated = $this->rewrite_json( $value, $withslashes );
@@ -416,8 +437,9 @@ REGEX;
                 if ( $in_style ) {
                     $tokens[ $index ] = $this->rewrite_css( $token, $withslashes );
                 }
-            } elseif ( preg_match( '~\A(<!--\s+wp:[\w/-]+\s+)(\{.*\})(\s*/?-->)\z~is', $token, $block ) ) {
-                $tokens[ $index ] = $block[1] . $this->rewrite_json( $block[2], $withslashes ) . $block[3];
+            } elseif ( preg_match( '~\A(<!--\s+wp:([\w/-]+)\s+)(\{.*\})(\s*/?-->)\z~is', $token, $block ) ) {
+                $media_block      = in_array( $block[2], array( 'image', 'cover', 'gallery', 'media-text', 'video', 'audio', 'file' ), true );
+                $tokens[ $index ] = $block[1] . $this->rewrite_json( $block[3], $withslashes, $media_block ) . $block[4];
             } elseif ( preg_match( '#^<(/?)style(?:\s|>)#i', $token, $style ) ) {
                 $in_style = '' === $style[1];
             }

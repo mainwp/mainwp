@@ -497,4 +497,55 @@ class Test_Post_Page_Image_Upload_Failure extends \WP_UnitTestCase {
 		$this->assertFileExists( $this->upload_dir['path'] . '/advanced.png' );
 		$this->assertSame( array(), $this->warnings );
 	}
+
+	/**
+	* A legitimate image may be imported, but adjacent prose, unrelated links and
+	* incomplete image references must survive the editor round trip verbatim.
+	*/
+	public function test_import_preserves_text_and_attribute_boundaries(): void {
+		$source = $this->source_url;
+		$photo = $source . 'success.png';
+		$text  = '<p>' . $photo . ' and ' . $source . 'notes/guide.html</p>'
+			. '<p title="' . $photo . '">The example says "' . $photo . '".</p>'
+			. '<a href="' . $source . 'notes/guide.html">Notes</a>'
+			. '<img src="' . $source . 'unfinished">Caption with "quoted.png" in the text.'
+			. '<img src="https://outside.example/photo.png?reference=' . $photo . '">'
+			. '<span data-caption="' . $source . 'notes/">Photo</span>';
+		$media = '<a href="' . $photo . '"><img src="' . $photo . '" srcset="' . $photo . ' 600w"></a>';
+		$local = $this->upload_dir['url'] . '/success.png';
+		$this->assertSame( $text . str_replace( $photo, $local, $media ), $this->import( 'combined', $text . $media ) );
+		$this->assertSame( array( $photo => 1 ), $this->downloads );
+	}
+
+	/**
+	* Advanced imports recognize complete values and preserve surrounding markup.
+	*/
+	public function test_advanced_import_keeps_url_delimiters_and_ignores_incomplete_values(): void {
+		$source = $this->source_url;
+		$photo  = $source . 'success.png';
+		$prefix = '<p title="' . $source . 'unfinished">A caption ending in .png</p>'
+			. '<p>' . $source . 'notes/readme.html</p>';
+		$style  = '<div style="background-image:url( ' . $photo . ' )"></div>'
+			. '<style>.photo {background-image:url("' . $photo . '")}</style>'
+			. '<!-- wp:image {"url":"' . $photo . '"} /-->';
+		$this->assertSame( $prefix . str_replace( $photo, $this->upload_dir['url'] . '/success.png', $style ), $this->import( 'advanced', $prefix . $style ) );
+		$this->assertSame( array( $photo => 1 ), $this->downloads );
+	}
+
+	/** A responsive candidate must refer to a file that exists at the destination. */
+	public function test_responsive_sources_use_generated_local_sizes(): void {
+		$source = $this->source_url;
+		$candidates = $source . 'success-75x5.png 75w, ' . $source . 'success-800x600.png 800w';
+		$content    = '<picture><source srcset="' . $candidates . '"><img src="' . $source . 'success.png"></picture>';
+		add_image_size( 'mainwp-test-candidate', 75, 5, true );
+		try {
+			$result = $this->import( 'embedded', $content );
+		} finally {
+			remove_image_size( 'mainwp-test-candidate' );
+		}
+		$local = $this->upload_dir['url'];
+		$this->assertFileExists( $this->upload_dir['path'] . '/success-75x5.png' );
+		$this->assertStringContainsString( 'srcset="' . $local . '/success-75x5.png 75w, ' . $source . 'success-800x600.png 800w"', $result );
+		$this->assertSame( array( $source . 'success.png' => 1 ), $this->downloads );
+	}
 }

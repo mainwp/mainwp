@@ -7,6 +7,7 @@
 
 namespace MainWP\Dashboard\Tests;
 
+use MainWP\Dashboard\MainWP_Post_Image_Importer;
 use MainWP\Dashboard\MainWP_Post_Page_Handler;
 
 /**
@@ -496,5 +497,133 @@ class Test_Post_Page_Image_Upload_Failure extends \WP_UnitTestCase {
 		$this->assertFileExists( $this->upload_dir['path'] . '/success.png' );
 		$this->assertFileExists( $this->upload_dir['path'] . '/advanced.png' );
 		$this->assertSame( array(), $this->warnings );
+	}
+
+	/**
+	* A legitimate image may be imported, but adjacent prose, unrelated links and
+	* incomplete image references must survive the editor round trip verbatim.
+	*/
+	public function test_import_preserves_text_and_attribute_boundaries(): void {
+		$source = $this->source_url;
+		$photo = $source . 'success.png';
+		$text  = '<p>' . $photo . ' and ' . $source . 'notes/guide.html</p>'
+			. '<p title="' . $photo . '">The example says "' . $photo . '".</p>'
+			. '<a href="' . $source . 'notes/guide.html">Notes</a>'
+			. '<img src="' . $source . 'unfinished">Caption with "quoted.png" in the text.'
+			. '<img src="https://outside.example/photo.png?reference=' . $photo . '">'
+			. '<span data-caption="' . $source . 'notes/">Photo</span>';
+		$media = '<a href="' . $photo . '"><img src="' . $photo . '" srcset="' . $photo . ' 600w"></a>';
+		$local = $this->upload_dir['url'] . '/success.png';
+		$this->assertSame( $text . str_replace( $photo, $local, $media ), $this->import( 'combined', $text . $media ) );
+		$this->assertSame( array( $photo => 1 ), $this->downloads );
+	}
+
+	/**
+	* Advanced imports recognize complete values and preserve surrounding markup.
+	*/
+	public function test_advanced_import_keeps_url_delimiters_and_ignores_incomplete_values(): void {
+		$source = $this->source_url;
+		$photo  = $source . 'success.png';
+		$prefix = '<p title="' . $source . 'unfinished">A caption ending in .png</p>'
+			. '<p>' . $source . 'notes/readme.html</p>';
+		$style  = '<div style="background-image:url( ' . $photo . ' )"></div>'
+			. '<style>.photo {background-image:url("' . $photo . '")}</style>'
+			. '<!-- wp:image {"url":"' . $photo . '"} /-->';
+		$this->assertSame( $prefix . str_replace( $photo, $this->upload_dir['url'] . '/success.png', $style ), $this->import( 'advanced', $prefix . $style ) );
+		$this->assertSame( array( $photo => 1 ), $this->downloads );
+	}
+
+	/** A responsive candidate must refer to a file that exists at the destination. */
+	public function test_responsive_sources_use_generated_local_sizes(): void {
+		$source = $this->source_url;
+		$candidates = $source . 'success-75x5.png 75w, ' . $source . 'success-800x600.png 800w';
+		$content    = '<a href="' . $source . 'success-75x5.png">Small</a><picture><source srcset="' . $candidates . '"><img src="' . $source . 'success.png"></picture>';
+		add_image_size( 'mainwp-test-candidate', 75, 5, true );
+		try {
+			$result = $this->import( 'embedded', $content );
+		} finally {
+			remove_image_size( 'mainwp-test-candidate' );
+		}
+		$local = $this->upload_dir['url'];
+		$this->assertFileExists( $this->upload_dir['path'] . '/success-75x5.png' );
+		$this->assertStringContainsString( 'srcset="' . $local . '/success-75x5.png 75w, ' . $local . '/success-800x600.png 800w"', $result );
+		$this->assertStringContainsString( 'href="' . $local . '/success-75x5.png"', $result );
+		$this->assertFileExists( $this->upload_dir['path'] . '/success-800x600.png' );
+		$this->assertSame( array( $source . 'success.png' => 1, $source . 'success-800x600.png' => 1 ), $this->downloads );
+	}
+
+	/** A size suffix alone does not identify a thumbnail. A missing linked original can fall back. */
+	public function test_dimensioned_image_names_use_the_file_in_the_post() {
+		$source    = 'https://source.example/uploads/';
+		$local     = 'https://local.example/uploads/';
+		$requests  = array();
+		$downloads = array();
+		$importer  = new MainWP_Post_Image_Importer(
+			array( 'baseurl' => $source ),
+			static function ( $url ) use ( &$requests, $source, $local ) {
+				$requests[] = $url;
+				if ( $source . 'poster.png' === $url || $source . 'missing-800x600.png' === $url ) {
+					throw new \RuntimeException( 'Remote file unavailable.' );
+				}
+				return array( 'url' => $local . basename( $url ) );
+			},
+			$downloads
+		);
+		$html = '<a href="' . $source . 'original.png">Other link</a><img src="' . $source . 'icon-32x32.png"><img src="' . $source . 'original-800x600.png">'
+			. '<a href="' . $source . 'poster.png"><img src="' . $source . 'poster-1200x900.png"></a>';
+		$this->assertSame( str_replace( 'src="' . $source, 'src="' . $local, $html ), $importer->rewrite_html( $html ) );
+		$missing = '<img src="' . $source . 'missing-800x600.png">';
+		$this->assertSame( $missing, $importer->rewrite_html( $missing ) );
+		$this->assertSame( array( $source . 'icon-32x32.png', $source . 'original-800x600.png', $source . 'poster.png', $source . 'poster-1200x900.png', $source . 'missing-800x600.png' ), $requests );
+	}
+
+	/** Import independent responsive files once, including when the post has no primary image source. */
+	public function test_responsive_only_images_keep_links_and_descriptors() {
+		$source    = 'https://source.example/uploads/';
+		$local     = 'https://local.example/uploads/';
+		$requests  = array();
+		$downloads = array();
+		$importer  = new MainWP_Post_Image_Importer(
+			array( 'baseurl' => $source ),
+			static function ( $url ) use ( &$requests, $local ) {
+				$requests[] = $url;
+				return array( 'url' => $local . basename( $url ) );
+			},
+			$downloads
+		);
+		$html = '<a href="' . $source . 'wide,photo.png"><picture><source srcset="' . $source . 'wide,photo.png 800w">'
+			. '<img srcset="' . $source . 'small.png, ' . $source . 'wide,photo.png 2x, https://external.example/photo.png 3x"></picture></a>';
+		$this->assertSame( str_replace( $source, $local, $html ), $importer->rewrite_html( $html ) );
+		$this->assertSame( array( $source . 'wide,photo.png', $source . 'small.png' ), $requests );
+	}
+
+	/** Only recognized JSON fields and CSS URL tokens identify media. Keep adjacent literals verbatim. */
+	public function test_builder_and_stylesheet_literals_remain_verbatim() {
+		$source    = 'https://source.example/uploads/';
+		$photo     = $source . 'photo.png';
+		$local     = 'https://local.example/photo.png';
+		$downloads = array();
+		$importer  = new MainWP_Post_Image_Importer(
+			array( 'baseurl' => $source ),
+			static function () use ( $local ) {
+				return array( 'url' => $local );
+			},
+			$downloads
+		);
+		$json = '{ "caption" : "' . $photo . '", "cta" : { "url" : "' . $photo . '" }, "settings" : { "imageUrl" : "' . $photo . '" } }';
+		foreach ( array( $json, '<!-- wp:image ' . $json . ' /-->' ) as $value ) {
+			$this->assertSame( str_replace( '"imageUrl" : "' . $photo, '"imageUrl" : "' . $local, $value ), $importer->rewrite_advanced( $value, false ) );
+		}
+		$escaped = str_replace( '/', '\\/', $json );
+		$this->assertSame( str_replace( '"imageUrl" : "' . str_replace( '/', '\\/', $photo ), '"imageUrl" : "' . $local, $escaped ), $importer->rewrite_advanced( $escaped, true ) );
+		$settings = '<div data-settings="' . esc_attr( $json ) . '" data-caption="' . esc_attr( $json ) . '"></div>';
+		$tags     = new \WP_HTML_Tag_Processor( $importer->rewrite_advanced( $settings, false ) );
+		$tags->next_tag();
+		$this->assertSame( str_replace( '"imageUrl" : "' . $photo, '"imageUrl" : "' . $local, $json ), $tags->get_attribute( 'data-settings' ) );
+		$this->assertSame( $json, $tags->get_attribute( 'data-caption' ) );
+		$background = '<div data-background="url(' . $photo . ')"></div>';
+		$this->assertSame( str_replace( $photo, $local, $background ), $importer->rewrite_advanced( $background, false ) );
+		$css = '<style>/* url(' . $photo . ') */ .credit::after{content:"url(' . $photo . ')"} .hero{background:url("' . $photo . '")}</style>';
+		$this->assertSame( str_replace( 'background:url("' . $photo, 'background:url("' . $local, $css ), $importer->rewrite_advanced( $css, false ) );
 	}
 }

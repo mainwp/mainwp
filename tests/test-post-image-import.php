@@ -168,10 +168,11 @@ class Test_Post_Image_Import extends \WP_UnitTestCase {
         $this->attachments = get_posts( array( 'post_type' => 'attachment', 'post_status' => 'inherit', 'fields' => 'ids', 'posts_per_page' => -1 ) );
         $this->assertSame( 'existing shared image', file_get_contents( $path ) );
         $this->assertSame( 1, substr_count( $content, 'src="' . $this->upload_dir['url'] . '/first.png"' ), $caller );
-        $this->assertSame( 3, substr_count( $content, 'src="' . $this->upload_dir['url'] . '/shared-1.png"' ), $caller );
+        $this->assertSame( 1, substr_count( $content, 'src="' . $this->upload_dir['url'] . '/shared-1.png"' ), $caller );
+        $this->assertSame( 2, substr_count( $content, 'src="' . $this->upload_dir['url'] . '/shared-150x150.png"' ), $caller );
         $this->assertStringNotContainsString( $this->source_url, $content );
-        $this->assertCount( 2, $this->temporary_files, 'Each original source should be downloaded once.' );
-        $this->assertCount( 2, $this->attachments, 'Repeated references should share one attachment.' );
+        $this->assertCount( 3, $this->temporary_files, 'Each distinct source should be downloaded once.' );
+        $this->assertCount( 3, $this->attachments, 'Repeated references should share one attachment.' );
         $this->assertFileDoesNotExist( $this->upload_dir['path'] . '/shared-2.png' );
     }
 

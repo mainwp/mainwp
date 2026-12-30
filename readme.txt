@@ -5,9 +5,9 @@ Author: mainwp
 Author URI: https://mainwp.com
 Plugin URI: https://mainwp.com
 Requires at least: 6.2
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 8.3
-Stable tag: 6.5.4
+Stable tag: 6.5.5
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -162,6 +162,10 @@ MainWP is pronounced as the word "Main" followed by the letters "WP" ("double-u 
 11. Dashboard Insights
 
 == Changelog ==
+
+= 6.5.5 - 12-30-2026 =
+
+* Security: Improved content validation when editing child site posts in the Dashboard.
 
 = 6.5.4 - 12-28-2026 =
 

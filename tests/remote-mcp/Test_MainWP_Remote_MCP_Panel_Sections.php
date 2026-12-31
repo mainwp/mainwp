@@ -38,7 +38,7 @@ class Test_MainWP_Remote_MCP_Panel_Sections extends \WP_UnitTestCase {
 	 *
 	 * @var array
 	 */
-	const PICKER_ORDER = array( 'Claude', 'ChatGPT', 'Claude Code', 'Cursor', 'VS Code', 'Codex CLI', 'Gemini CLI', 'Zed', '5ire', 'AnythingLLM', 'Cherry Studio', 'Claude Desktop', 'Cline', 'Continue', 'Goose', 'Jan', 'LM Studio', 'mcp-remote', 'Msty', 'Open WebUI', 'Qwen Code', 'Roo Code', 'Another app' );
+	const PICKER_ORDER = array( 'Claude', 'ChatGPT', 'Claude Code', 'Cursor', 'VS Code', 'Codex CLI', 'Gemini CLI', 'Zed', '5ire', 'AnythingLLM', 'Automatio', 'Cherry Studio', 'Claude Desktop', 'Cline', 'Continue', 'Goose', 'Jan', 'LM Studio', 'mcp-remote', 'Msty', 'Open WebUI', 'Qwen Code', 'Roo Code', 'Another app' );
 
 	/**
 	 * Apps whose configuration carries a connection token.
@@ -231,7 +231,7 @@ class Test_MainWP_Remote_MCP_Panel_Sections extends \WP_UnitTestCase {
 				$this->assertStringContainsString( 'Approve the request that opens in your browser. The app then shows under Connected apps.', $segment, $app . ' sign-in steps' );
 			}
 		}
-		foreach ( array( 'Claude', 'Claude Desktop', 'ChatGPT' ) as $app ) {
+		foreach ( array( 'Claude', 'Claude Desktop', 'ChatGPT', 'Automatio' ) as $app ) {
 			$segment = $this->app_segment( $html, $app );
 			$this->assertStringContainsString( 'Copy this address', $segment );
 			$this->assertMatchesRegularExpression( '#<pre id="[^"]+">' . preg_quote( self::RESOURCE, '#' ) . '</pre>#', $segment, $app . ': the address alone' );

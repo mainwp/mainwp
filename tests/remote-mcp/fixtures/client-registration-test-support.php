@@ -172,8 +172,8 @@ trait Remote_MCP_Registration_Fixtures {
 	}
 
 	/**
-	 * A client lookup over fixture documents for all seven bundled ids. Shape fixtures stand in for
-	 * claude, claude-code, chatgpt and goose; the other three get a minimal valid document.
+	 * A client lookup over fixture documents for all eight bundled ids. Shape fixtures stand in for
+	 * claude, claude-code, chatgpt and goose; the other four get a minimal valid document.
 	 *
 	 * @param array $documents File name => raw document, replacing the defaults.
 	 * @return Remote_MCP_Registration_Test_Known_Clients

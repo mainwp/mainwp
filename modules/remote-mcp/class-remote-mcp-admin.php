@@ -1261,6 +1261,11 @@ class Remote_MCP_Admin implements Hook_Provider {
                 'copy'    => 'address',
                 'where'   => __( 'In ChatGPT on the web, add a custom MCP server and paste the address. Sign in with your Dashboard account when asked.', 'mainwp' ),
             ),
+            'Automatio'      => array(
+                'connect' => $hosted,
+                'copy'    => 'address',
+                'where'   => __( 'In Automatio, open Integrations > MCP, choose Add by URL and paste the address. Choose to sign in with the provider, then use your Dashboard account.', 'mainwp' ),
+            ),
             'VS Code'        => array(
                 'connect' => $json( array( 'servers' => array( 'mainwp' => array( 'type' => 'http' ) + $http ) ) ),
                 'copy'    => 'settings',

@@ -665,6 +665,7 @@ class Test_MainWP_Remote_MCP_Admin extends \WP_UnitTestCase {
 			'Claude Desktop' => self::RESOURCE . '</pre>',
 			'Claude Code'    => 'claude mcp add',
 			'ChatGPT'        => self::RESOURCE . '</pre>',
+			'Automatio'      => self::RESOURCE . '</pre>',
 			'VS Code'        => 'servers',
 			'Codex CLI'      => 'mcp_servers.mainwp',
 			'Zed'            => 'context_servers',

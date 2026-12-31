@@ -103,6 +103,7 @@ class Remote_MCP_Self_Test implements Enable_Check {
         'https://chatgpt.com/oauth/codex/client.json'      => 'Codex CLI',
         'https://zed.dev/oauth/client-metadata.json'       => 'Zed',
         'https://goose-docs.ai/oauth/client-metadata.json' => 'Goose',
+        'https://automatio.ai/api/integrations/mcp/oauth/client-metadata' => 'Automatio',
     );
 
     /**

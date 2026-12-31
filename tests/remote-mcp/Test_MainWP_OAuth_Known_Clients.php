@@ -39,6 +39,7 @@ class Test_MainWP_OAuth_Known_Clients extends \WP_UnitTestCase {
 		'https://chatgpt.com/oauth/codex/client.json'      => array( 'codex-cli.json', 'result', 'result' ),
 		'https://zed.dev/oauth/client-metadata.json'       => array( 'zed.json', 'result', 'result' ),
 		'https://goose-docs.ai/oauth/client-metadata.json' => array( 'goose.json', 'result', 'result' ),
+		'https://automatio.ai/api/integrations/mcp/oauth/client-metadata' => array( 'automatio.json', 'result', 'result' ),
 	);
 
 	/**
@@ -53,7 +54,7 @@ class Test_MainWP_OAuth_Known_Clients extends \WP_UnitTestCase {
 		return $raw;
 	}
 
-	public function test_registry_holds_exactly_the_seven_bundled_clients() {
+	public function test_registry_holds_exactly_the_eight_bundled_clients() {
 		$this->assertSame( array_keys( self::BUNDLED ), array_keys( OAuth_Known_Clients::REGISTRY ) );
 		$labels = array();
 		foreach ( self::BUNDLED as $client_id => list( $file, $delivery, $step_up ) ) {
@@ -65,7 +66,7 @@ class Test_MainWP_OAuth_Known_Clients extends \WP_UnitTestCase {
 			$this->assertNotSame( '', $entry['label'] );
 			$labels[] = $entry['label'];
 		}
-		$this->assertSame( array( 'Claude', 'Claude Code', 'ChatGPT', 'VS Code', 'Codex CLI', 'Zed', 'Goose' ), $labels );
+		$this->assertSame( array( 'Claude', 'Claude Code', 'ChatGPT', 'VS Code', 'Codex CLI', 'Zed', 'Goose', 'Automatio' ), $labels );
 		$this->assertSame( array( 'mainwp-cursor', 'mainwp-gemini-cli' ), array_keys( OAuth_Known_Clients::STATIC_CLIENTS ) );
 
 		// Registry clients keep their identity; other HTTPS ids get an uncached descriptor.

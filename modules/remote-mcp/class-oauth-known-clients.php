@@ -85,6 +85,14 @@ class OAuth_Known_Clients implements Known_Clients {
             'approval_delivery' => 'result',
             'step_up'           => 'result',
         ),
+        'https://automatio.ai/api/integrations/mcp/oauth/client-metadata' => array(
+            'file'              => 'automatio.json',
+            'label'             => 'Automatio',
+            'fetched'           => '2026-12-31',
+            'sha256'            => '13a592f5d83e7fe8debca99386f018b93ba94dc1248018cccfd2bc7039919919',
+            'approval_delivery' => 'result',
+            'step_up'           => 'result',
+        ),
     );
 
     /**
